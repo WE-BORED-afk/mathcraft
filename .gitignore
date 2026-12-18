@@ -1,0 +1,12 @@
+node_modules
+dist
+.pylibs
+__pycache__/
+*.pyc
+*.tsbuildinfo
+*.log
+.DS_Store
+.vercel
+public/mathlive
+public/pyodide/*
+!public/pyodide/wheels

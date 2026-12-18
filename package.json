@@ -1,0 +1,36 @@
+{
+  "name": "mathcraft",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "node scripts/setup-offline-assets.mjs && tsc -b && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "setup:assets": "node scripts/setup-offline-assets.mjs"
+  },
+  "dependencies": {
+    "html-to-image": "^1.11.13",
+    "katex": "^0.16.22",
+    "lucide-react": "^1.94.0",
+    "mathjs": "^15.3.0",
+    "mathlive": "^0.111.4",
+    "pyodide": "^0.27.8",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/katex": "^0.16.7",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^6.3.1",
+    "jsdom": "^26.1.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.8.3",
+    "vite": "^8.4.4",
+    "vite-plugin-pwa": "^2.0.0",
+    "vitest": "^5.1.2"
+  }
+}

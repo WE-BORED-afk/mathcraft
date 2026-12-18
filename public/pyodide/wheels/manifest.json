@@ -1,0 +1,6 @@
+{
+  "wheels": [
+    "mpmath-1.4.1-py3-none-any.whl",
+    "sympy-1.14.0-py3-none-any.whl"
+  ]
+}
