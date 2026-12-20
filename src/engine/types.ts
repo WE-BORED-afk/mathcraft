@@ -55,6 +55,7 @@ export interface SolveResult {
   ok: boolean;
   engine: 'fast' | 'sympy';
   inputLatex: string;
+  angleMode?: AngleMode;
   domain: ProblemDomain;
   domainLabelTh: string;
   finalAnswerLatex: string;

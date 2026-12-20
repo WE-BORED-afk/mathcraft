@@ -1,7 +1,7 @@
 import { Bookmark, Search, Trash2, X } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { HistoryItem } from '../engine/types';
-import { KatexMath } from './KatexMath';
+import { KatexMath, shouldPrefixEquals } from './KatexMath';
 
 interface HistoryDrawerProps {
   open: boolean;
@@ -24,6 +24,42 @@ export function HistoryDrawer({
 }: HistoryDrawerProps) {
   const [tab, setTab] = useState<'all' | 'bookmarked'>('all');
   const [query, setQuery] = useState('');
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  const unbookmarkedCount = useMemo(
+    () => history.filter((item) => !item.bookmarked).length,
+    [history],
+  );
+
+  const bookmarkedCount = history.length - unbookmarkedCount;
+
+  useEffect(() => {
+    if (!open) {
+      setConfirmClear(false);
+      return;
+    }
+
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (unbookmarkedCount === 0) {
+      setConfirmClear(false);
+    }
+  }, [unbookmarkedCount]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -33,6 +69,7 @@ export function HistoryDrawer({
       return (
         item.latex.toLowerCase().includes(q) ||
         item.answerPlain.toLowerCase().includes(q) ||
+        item.answerLatex.toLowerCase().includes(q) ||
         item.domainLabelTh.toLowerCase().includes(q)
       );
     });
@@ -40,8 +77,23 @@ export function HistoryDrawer({
 
   if (!open) return null;
 
+  const hasQuery = query.trim().length > 0;
+  const emptyMessage = hasQuery
+    ? 'ไม่พบรายการที่ค้นหา'
+    : tab === 'bookmarked'
+      ? 'ยังไม่มีโจทย์ที่ติดบุ๊กมาร์ก'
+      : 'ยังไม่มีประวัติการคำนวณ';
+
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/50 backdrop-blur-xs">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="ประวัติการคำนวณและบุ๊กมาร์ก"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 flex justify-end bg-slate-950/50 backdrop-blur-xs"
+    >
       <div className="w-full max-w-md h-full bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col">
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-3.5 border-b border-slate-200 dark:border-slate-800">
@@ -81,7 +133,7 @@ export function HistoryDrawer({
                   : 'text-slate-600 dark:text-slate-400'
               }`}
             >
-              บุ๊กมาร์ก ({history.filter((i) => i.bookmarked).length})
+              บุ๊กมาร์ก ({bookmarkedCount})
             </button>
           </div>
 
@@ -101,78 +153,110 @@ export function HistoryDrawer({
         <div className="flex-1 overflow-y-auto p-3 space-y-2.5 scrollbar-thin">
           {filtered.length === 0 ? (
             <div className="py-12 text-center text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-              {tab === 'bookmarked' ? 'ยังไม่มีโจทย์ที่ติดบุ๊กมาร์ก' : 'ยังไม่มีประวัติการคำนวณ'}
+              {emptyMessage}
             </div>
           ) : (
-            filtered.map((item) => (
-              <div
-                key={item.id}
-                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3 hover:border-indigo-400/70 transition"
-              >
-                <div className="flex items-center justify-between gap-2 mb-1.5">
-                  <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300">
-                    {item.domainLabelTh} · {item.angleMode}
-                  </span>
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => onToggleBookmark(item.id)}
-                      className={`p-1 rounded-lg transition ${
-                        item.bookmarked
-                          ? 'text-amber-500 hover:bg-amber-500/10'
-                          : 'text-slate-400 hover:text-amber-500'
-                      }`}
-                      aria-label="บุ๊กมาร์ก"
-                    >
-                      <Bookmark
-                        className="w-3.5 h-3.5"
-                        fill={item.bookmarked ? 'currentColor' : 'none'}
-                      />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onDelete(item.id)}
-                      className="p-1 rounded-lg text-slate-400 hover:text-rose-500"
-                      aria-label="ลบรายการนี้"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSelect(item);
-                    onClose();
-                  }}
-                  className="w-full text-left space-y-1"
+            filtered.map((item) => {
+              const prefixEq = shouldPrefixEquals(item.answerLatex);
+              return (
+                <div
+                  key={item.id}
+                  className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/50 p-3 hover:border-indigo-400/70 transition"
                 >
-                  <div className="text-sm text-slate-800 dark:text-slate-100 overflow-x-auto">
-                    <KatexMath latex={item.latex} />
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300">
+                      {item.domainLabelTh} · {item.angleMode}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => onToggleBookmark(item.id)}
+                        className={`p-1 rounded-lg transition ${
+                          item.bookmarked
+                            ? 'text-amber-500 hover:bg-amber-500/10'
+                            : 'text-slate-400 hover:text-amber-500'
+                        }`}
+                        aria-label="บุ๊กมาร์ก"
+                      >
+                        <Bookmark
+                          className="w-3.5 h-3.5"
+                          fill={item.bookmarked ? 'currentColor' : 'none'}
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDelete(item.id)}
+                        className="p-1 rounded-lg text-slate-400 hover:text-rose-500"
+                        aria-label="ลบรายการนี้"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
-                  <div className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 overflow-x-auto">
-                    = <KatexMath latex={item.answerLatex} />
-                  </div>
-                </button>
-              </div>
-            ))
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelect(item);
+                      onClose();
+                    }}
+                    className="w-full text-left space-y-1"
+                  >
+                    <div className="text-sm text-slate-800 dark:text-slate-100 overflow-x-auto">
+                      <KatexMath latex={item.latex} />
+                    </div>
+                    <div className="text-xs font-semibold text-indigo-600 dark:text-indigo-400 overflow-x-auto">
+                      {prefixEq ? '= ' : ''}
+                      <KatexMath latex={item.answerLatex} />
+                    </div>
+                  </button>
+                </div>
+              );
+            })
           )}
         </div>
 
         {/* Footer */}
         {history.length > 0 && (
-          <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex justify-between items-center">
+          <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex justify-between items-center gap-2">
             <span className="text-[11px] text-slate-500 dark:text-slate-400">
               เก็บในเครื่อง (ออฟไลน์ 100%)
             </span>
-            <button
-              type="button"
-              onClick={onClearAll}
-              className="text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline"
-            >
-              ล้างประวัติ (เก็บบุ๊กมาร์ก)
-            </button>
+            {unbookmarkedCount > 0 ? (
+              confirmClear ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearAll();
+                      setConfirmClear(false);
+                    }}
+                    className="px-2 py-1 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white transition"
+                  >
+                    ยืนยันล้าง ({unbookmarkedCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClear(false)}
+                    className="px-2 py-1 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+                  >
+                    ยกเลิก
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmClear(true)}
+                  className="text-xs font-medium text-rose-600 dark:text-rose-400 hover:underline"
+                >
+                  ล้างประวัติ (เก็บบุ๊กมาร์ก)
+                </button>
+              )
+            ) : (
+              <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                ทุกรายการถูกบุ๊กมาร์กไว้
+              </span>
+            )}
           </div>
         )}
       </div>

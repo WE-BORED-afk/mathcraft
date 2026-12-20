@@ -4,6 +4,8 @@ import {
   CornerDownLeft,
   Delete,
   History,
+  Redo2,
+  Undo2,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { EditorSlotContext } from '../engine/slotContext';
@@ -170,7 +172,7 @@ const TRIG_KEYS: KeyDef[] = [
   { label: 'sec', insert: '\\sec(#0)', kind: 'sym' },
   { label: 'csc', insert: '\\csc(#0)', kind: 'sym' },
 
-  { label: '□°', insert: '^{\\circ}', kind: 'sym' },
+  { label: '□°', insert: '#@^{\\circ}', kind: 'sym' },
   { label: 'arcsin', insert: '\\arcsin(#0)', kind: 'sym' },
   { label: 'arccos', insert: '\\arccos(#0)', kind: 'sym' },
   { label: 'arctan', insert: '\\arctan(#0)', kind: 'sym' },
@@ -211,8 +213,8 @@ const CALCULUS_KEYS: KeyDef[] = [
   { label: '∑', insert: '\\sum_{#?=#?}^{#?} #0', kind: 'sym' },
   { label: 'dx', insert: '\\,dx', kind: 'sym' },
   { label: 'dt', insert: '\\,dt', kind: 'sym' },
-  { label: 'x', insert: 'x', kind: 'sym' },
-  { label: 't', insert: 't', kind: 'sym' },
+  { label: 'x', insert: 'x', kind: 'sym', allowInVariableSlot: true },
+  { label: 't', insert: 't', kind: 'sym', allowInVariableSlot: true },
 ];
 
 const ABC_KEYS: string[] = [
@@ -227,7 +229,7 @@ const ABC_DISPLAY: Record<string, string> = {
   '\\beta ': 'β',
   '\\theta ': 'θ',
   '\\rho ': 'ρ',
-  '\\phi ': 'Φ',
+  '\\phi ': 'φ',
   '\\lambda ': 'λ',
 };
 
@@ -235,7 +237,7 @@ interface ActivePopover {
   keyIdx: number;
   variants: KeyVariant[];
   anchorRect: DOMRect;
-  hoveredIdx: number;
+  hoveredIdx: number | null;
 }
 
 export function MathKeypad({
@@ -252,39 +254,92 @@ export function MathKeypad({
   const [showAbc, setShowAbc] = useState(false);
   const [popover, setPopover] = useState<ActivePopover | null>(null);
 
+  const onInsertRef = useRef(onInsert);
+  const onCommandRef = useRef(onCommand);
+  onInsertRef.current = onInsert;
+  onCommandRef.current = onCommand;
+
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const holdCleanupRef = useRef<(() => void) | null>(null);
   const pointerDownKeyRef = useRef<number | null>(null);
   const longPressedRef = useRef(false);
+  const basicPointerTsRef = useRef(-1000);
   const popoverRef = useRef<ActivePopover | null>(null);
   popoverRef.current = popover;
+
+  // Hold-to-repeat refs for Delete / ArrowLeft / ArrowRight utility buttons
+  const repeatDelayRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const repeatIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const repeatCleanupRef = useRef<(() => void) | null>(null);
+  const repeatPointerTsRef = useRef(-1000);
 
   const clearHoldTimer = useCallback(() => {
     if (holdTimerRef.current) {
       clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
     }
+    if (holdCleanupRef.current) {
+      holdCleanupRef.current();
+      holdCleanupRef.current = null;
+    }
   }, []);
 
+  const stopRepeat = useCallback(() => {
+    if (repeatDelayRef.current) {
+      clearTimeout(repeatDelayRef.current);
+      repeatDelayRef.current = null;
+    }
+    if (repeatIntervalRef.current) {
+      clearInterval(repeatIntervalRef.current);
+      repeatIntervalRef.current = null;
+    }
+    if (repeatCleanupRef.current) {
+      repeatCleanupRef.current();
+      repeatCleanupRef.current = null;
+    }
+  }, []);
+
+  const isPopoverOpen = popover !== null;
+
   useEffect(() => {
-    if (!popover) return;
+    if (!isPopoverOpen) return;
 
     const handleMove = (e: PointerEvent) => {
+      const current = popoverRef.current;
+      if (!current) return;
       const el = document.elementFromPoint(e.clientX, e.clientY);
       const item = el?.closest('[data-variant-idx]') as HTMLElement | null;
       if (item) {
         const idx = Number(item.dataset.variantIdx);
         if (Number.isFinite(idx)) {
-          setPopover((prev) => (prev ? { ...prev, hoveredIdx: idx } : null));
+          setPopover((prev) =>
+            prev && prev.hoveredIdx !== idx ? { ...prev, hoveredIdx: idx } : prev,
+          );
         }
+        return;
       }
+
+      // If pointer stays inside the original anchor button, keep default variant[0] selected.
+      // Dragging completely away outside both popover and anchor button cancels (hoveredIdx = null).
+      const r = current.anchorRect;
+      const insideAnchor =
+        e.clientX >= r.left - 8 &&
+        e.clientX <= r.right + 8 &&
+        e.clientY >= r.top - 8 &&
+        e.clientY <= r.bottom + 8;
+      const nextIdx = insideAnchor ? 0 : null;
+      setPopover((prev) =>
+        prev && prev.hoveredIdx !== nextIdx ? { ...prev, hoveredIdx: nextIdx } : prev,
+      );
     };
 
     const handleUp = () => {
+      basicPointerTsRef.current = performance.now();
       const current = popoverRef.current;
-      if (current) {
-        const chosen = current.variants[current.hoveredIdx] ?? current.variants[0];
+      if (current && current.hoveredIdx !== null) {
+        const chosen = current.variants[current.hoveredIdx];
         if (chosen) {
-          onInsert(chosen.insert);
+          onInsertRef.current(chosen.insert);
         }
       }
       setPopover(null);
@@ -292,18 +347,32 @@ export function MathKeypad({
       longPressedRef.current = false;
     };
 
+    const handleCancel = () => {
+      basicPointerTsRef.current = performance.now();
+      // Gesture cancellation dismisses the popover WITHOUT inserting any variant
+      setPopover(null);
+      pointerDownKeyRef.current = null;
+      longPressedRef.current = false;
+    };
+
     window.addEventListener('pointermove', handleMove);
     window.addEventListener('pointerup', handleUp);
-    window.addEventListener('pointercancel', handleUp);
+    window.addEventListener('pointercancel', handleCancel);
 
     return () => {
       window.removeEventListener('pointermove', handleMove);
       window.removeEventListener('pointerup', handleUp);
-      window.removeEventListener('pointercancel', handleUp);
+      window.removeEventListener('pointercancel', handleCancel);
     };
-  }, [popover !== null, onInsert]);
+  }, [isPopoverOpen]);
 
-  useEffect(() => () => clearHoldTimer(), [clearHoldTimer]);
+  useEffect(
+    () => () => {
+      clearHoldTimer();
+      stopRepeat();
+    },
+    [clearHoldTimer, stopRepeat],
+  );
 
   const handleBasicPointerDown = (
     e: React.PointerEvent<HTMLButtonElement>,
@@ -311,14 +380,34 @@ export function MathKeypad({
     key: KeyDef,
   ) => {
     if (slotContext === 'variable-only' && !key.allowInVariableSlot) return;
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
     e.preventDefault();
     clearHoldTimer();
     pointerDownKeyRef.current = idx;
     longPressedRef.current = false;
+    basicPointerTsRef.current = performance.now();
 
     if (key.variants && key.variants.length > 0) {
       const rect = e.currentTarget.getBoundingClientRect();
+      const cancelPendingHold = () => {
+        if (!longPressedRef.current) {
+          clearHoldTimer();
+          pointerDownKeyRef.current = null;
+        }
+      };
+      window.addEventListener('pointerup', cancelPendingHold);
+      window.addEventListener('pointercancel', cancelPendingHold);
+      holdCleanupRef.current = () => {
+        window.removeEventListener('pointerup', cancelPendingHold);
+        window.removeEventListener('pointercancel', cancelPendingHold);
+      };
+
       holdTimerRef.current = setTimeout(() => {
+        if (holdCleanupRef.current) {
+          holdCleanupRef.current();
+          holdCleanupRef.current = null;
+        }
+        holdTimerRef.current = null;
         longPressedRef.current = true;
         setPopover({
           keyIdx: idx,
@@ -332,22 +421,87 @@ export function MathKeypad({
 
   const handleBasicPointerUp = (idx: number, key: KeyDef) => {
     clearHoldTimer();
+    basicPointerTsRef.current = performance.now();
     if (pointerDownKeyRef.current !== idx) return;
     pointerDownKeyRef.current = null;
 
     if (!longPressedRef.current && key.insert) {
-      onInsert(key.insert);
+      onInsertRef.current(key.insert);
+    }
+  };
+
+  const handleBasicPointerLeave = () => {
+    // Cancel pending hold timer when dragging off before the popover opens
+    if (!longPressedRef.current) {
+      clearHoldTimer();
+      pointerDownKeyRef.current = null;
     }
   };
 
   const handleBasicPointerCancel = () => {
     clearHoldTimer();
+    basicPointerTsRef.current = performance.now();
     if (!longPressedRef.current) {
       pointerDownKeyRef.current = null;
     }
   };
 
+  const handleBasicClick = (
+    e: React.MouseEvent<HTMLButtonElement>,
+    key: KeyDef,
+  ) => {
+    // Pointer clicks/taps (e.detail > 0 or within 400ms of pointerdown/up) are already handled
+    // by handleBasicPointerUp / popover handleUp. Only handle keyboard (Enter/Space, e.detail === 0).
+    if (e.detail > 0 || performance.now() - basicPointerTsRef.current < 400) {
+      return;
+    }
+    if (slotContext === 'variable-only' && !key.allowInVariableSlot) return;
+    if (key.insert) {
+      onInsertRef.current(key.insert);
+    }
+  };
+
+  const startRepeatCommand = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    cmd: string,
+  ) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    e.preventDefault();
+    stopRepeat();
+    repeatPointerTsRef.current = performance.now();
+    onCommandRef.current(cmd);
+
+    const endRepeat = () => {
+      repeatPointerTsRef.current = performance.now();
+      stopRepeat();
+    };
+    window.addEventListener('pointerup', endRepeat);
+    window.addEventListener('pointercancel', endRepeat);
+    repeatCleanupRef.current = () => {
+      window.removeEventListener('pointerup', endRepeat);
+      window.removeEventListener('pointercancel', endRepeat);
+    };
+
+    repeatDelayRef.current = setTimeout(() => {
+      repeatIntervalRef.current = setInterval(() => {
+        onCommandRef.current(cmd);
+      }, 75);
+    }, 380);
+  };
+
+  const handleRepeatClick = (
+    e: React.MouseEvent<HTMLButtonElement>,
+    cmd: string,
+  ) => {
+    // Only handle keyboard activation (Enter/Space, e.detail === 0); pointer taps already fired on pointerdown
+    if (e.detail > 0 || performance.now() - repeatPointerTsRef.current < 400) {
+      return;
+    }
+    onCommandRef.current(cmd);
+  };
+
   const handleSecondaryKeyClick = (key: KeyDef) => {
+    if (slotContext === 'variable-only' && !key.allowInVariableSlot) return;
     if (key.action === 'deg_rad') {
       onToggleAngleMode();
       return;
@@ -359,16 +513,20 @@ export function MathKeypad({
       return;
     }
     if (key.insert) {
-      onInsert(key.insert);
+      onInsertRef.current(key.insert);
       setActiveTab('basic');
       setShowAbc(false);
     }
   };
 
   const handleAbcClick = (token: string) => {
-    onInsert(token);
+    onInsertRef.current(token);
     setShowAbc(false);
     setActiveTab('basic');
+  };
+
+  const preventFocusSteal = (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
   };
 
   const pillTabs: Array<{ id: KeypadTab; label: string }> = [
@@ -390,7 +548,7 @@ export function MathKeypad({
 
   const popoverStyle = (() => {
     if (!popover) return undefined;
-    const estWidth = popover.variants.length * 56 + 12;
+    const estWidth = popover.variants.length * 58 + 14;
     const center = popover.anchorRect.left + popover.anchorRect.width / 2;
     const clampedLeft = Math.max(
       8,
@@ -404,15 +562,20 @@ export function MathKeypad({
 
   return (
     <div className="space-y-2.5 select-none">
-      {/* 1. Top 6-Icon Utility Bar */}
-      <div className="grid grid-cols-6 gap-1 pb-1 border-b border-slate-200/80 dark:border-slate-800">
+      {/* 1. Top 8-Icon Utility Bar (with Undo/Redo & Hold-to-Repeat) */}
+      <div className="grid grid-cols-8 gap-1 pb-1 border-b border-slate-200/80 dark:border-slate-800">
         <button
           type="button"
+          onMouseDown={preventFocusSteal}
           onClick={() => setShowAbc((prev) => !prev)}
-          className={`h-10 rounded-xl text-sm font-semibold transition flex items-center justify-center ${
+          className={`h-10 rounded-xl text-xs sm:text-sm font-semibold transition flex items-center justify-center touch-manipulation ${
             showAbc
               ? 'bg-slate-800 text-white dark:bg-slate-200 dark:text-slate-900'
               : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+          } ${
+            isVarSlot && !showAbc
+              ? 'ring-2 ring-slate-800/30 dark:ring-slate-200/40'
+              : ''
           }`}
           aria-label="แป้นตัวอักษร abc"
         >
@@ -420,46 +583,77 @@ export function MathKeypad({
         </button>
         <button
           type="button"
+          onMouseDown={preventFocusSteal}
           onClick={onOpenHistory}
           disabled={isVarSlot}
-          className="h-10 rounded-xl text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center transition disabled:opacity-25 disabled:pointer-events-none"
+          className="h-10 rounded-xl text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center transition disabled:opacity-25 disabled:pointer-events-none touch-manipulation"
           aria-label="ประวัติ"
         >
-          <History className="w-[18px] h-[18px]" />
+          <History className="w-[17px] h-[17px]" />
         </button>
         <button
           type="button"
-          onClick={() => onCommand('moveToPreviousChar')}
-          className="h-10 rounded-xl text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center transition"
+          onMouseDown={preventFocusSteal}
+          onClick={() => onCommandRef.current('undo')}
+          className="h-10 rounded-xl text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center transition touch-manipulation"
+          title="เลิกทำ (Undo)"
+          aria-label="เลิกทำ"
+        >
+          <Undo2 className="w-[17px] h-[17px]" />
+        </button>
+        <button
+          type="button"
+          onMouseDown={preventFocusSteal}
+          onClick={() => onCommandRef.current('redo')}
+          className="h-10 rounded-xl text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center transition touch-manipulation"
+          title="ทำซ้ำ (Redo)"
+          aria-label="ทำซ้ำ"
+        >
+          <Redo2 className="w-[17px] h-[17px]" />
+        </button>
+        <button
+          type="button"
+          onMouseDown={preventFocusSteal}
+          onPointerDown={(e) => startRepeatCommand(e, 'moveToPreviousChar')}
+          onPointerLeave={stopRepeat}
+          onClick={(e) => handleRepeatClick(e, 'moveToPreviousChar')}
+          className="h-10 rounded-xl text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center transition touch-manipulation"
           aria-label="เลื่อนซ้าย"
         >
-          <ArrowLeft className="w-[18px] h-[18px]" />
+          <ArrowLeft className="w-[17px] h-[17px]" />
         </button>
         <button
           type="button"
-          onClick={() => onCommand('moveToNextChar')}
-          className="h-10 rounded-xl text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center transition"
+          onMouseDown={preventFocusSteal}
+          onPointerDown={(e) => startRepeatCommand(e, 'moveToNextChar')}
+          onPointerLeave={stopRepeat}
+          onClick={(e) => handleRepeatClick(e, 'moveToNextChar')}
+          className="h-10 rounded-xl text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center transition touch-manipulation"
           aria-label="เลื่อนขวา"
         >
-          <ArrowRight className="w-[18px] h-[18px]" />
+          <ArrowRight className="w-[17px] h-[17px]" />
         </button>
         <button
           type="button"
+          onMouseDown={preventFocusSteal}
           onClick={onNewLine}
           disabled={isVarSlot}
-          className="h-10 rounded-xl text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center transition disabled:opacity-25 disabled:pointer-events-none"
+          className="h-10 rounded-xl text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center transition disabled:opacity-25 disabled:pointer-events-none touch-manipulation"
           title="ระบบสมการหลายบรรทัด"
           aria-label="ระบบสมการหลายบรรทัด"
         >
-          <CornerDownLeft className="w-[18px] h-[18px]" />
+          <CornerDownLeft className="w-[17px] h-[17px]" />
         </button>
         <button
           type="button"
-          onClick={() => onCommand('deleteBackward')}
-          className="h-10 rounded-xl text-slate-700 dark:text-slate-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:text-rose-700 dark:hover:text-rose-300 flex items-center justify-center transition"
+          onMouseDown={preventFocusSteal}
+          onPointerDown={(e) => startRepeatCommand(e, 'deleteBackward')}
+          onPointerLeave={stopRepeat}
+          onClick={(e) => handleRepeatClick(e, 'deleteBackward')}
+          className="h-10 rounded-xl text-slate-700 dark:text-slate-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:text-rose-700 dark:hover:text-rose-300 flex items-center justify-center transition touch-manipulation"
           aria-label="ลบ"
         >
-          <Delete className="w-[18px] h-[18px]" />
+          <Delete className="w-[17px] h-[17px]" />
         </button>
       </div>
 
@@ -471,11 +665,12 @@ export function MathKeypad({
             <button
               key={tab.id}
               type="button"
+              onMouseDown={preventFocusSteal}
               onClick={() => {
                 setShowAbc(false);
                 setActiveTab(tab.id);
               }}
-              className={`py-2 px-1 rounded-full text-[11px] sm:text-xs font-semibold border transition truncate ${
+              className={`py-2 px-1 rounded-full text-[11px] sm:text-xs font-semibold border transition truncate touch-manipulation ${
                 isActive
                   ? 'bg-slate-800 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-800 dark:border-slate-100 shadow-xs'
                   : 'bg-white dark:bg-[#1c202a] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -495,8 +690,9 @@ export function MathKeypad({
               <button
                 key={token}
                 type="button"
+                onMouseDown={preventFocusSteal}
                 onClick={() => handleAbcClick(token)}
-                className="h-12 sm:h-[52px] rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#232834] hover:bg-slate-100 dark:hover:bg-[#2d3342] text-slate-900 dark:text-slate-100 text-base font-medium active:scale-95 transition flex items-center justify-center"
+                className="h-12 sm:h-[52px] rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#232834] hover:bg-slate-100 dark:hover:bg-[#2d3342] text-slate-900 dark:text-slate-100 text-base font-medium active:scale-95 transition flex items-center justify-center touch-manipulation"
               >
                 {ABC_DISPLAY[token] ?? token}
               </button>
@@ -512,10 +708,13 @@ export function MathKeypad({
                   key={`basic-${idx}-${k.label}`}
                   type="button"
                   disabled={dimmed}
+                  onMouseDown={preventFocusSteal}
                   onContextMenu={(e) => e.preventDefault()}
                   onPointerDown={(e) => handleBasicPointerDown(e, idx, k)}
                   onPointerUp={() => handleBasicPointerUp(idx, k)}
+                  onPointerLeave={handleBasicPointerLeave}
                   onPointerCancel={handleBasicPointerCancel}
+                  onClick={(e) => handleBasicClick(e, k)}
                   className={`relative h-12 sm:h-[52px] rounded-xl border transition active:scale-95 flex items-center justify-center touch-none ${getKeyButtonStyle(
                     k.kind,
                   )} ${dimmed ? 'opacity-25 pointer-events-none' : ''} ${
@@ -536,53 +735,72 @@ export function MathKeypad({
             })}
           </div>
         ) : activeTab === 'trig' ? (
-          <div className="overflow-x-auto overflow-y-hidden scrollbar-thin h-full">
+          <div className="overflow-x-auto overflow-y-hidden scrollbar-thin h-full pb-2.5">
             <div className="grid grid-cols-7 gap-1.5 min-w-[460px]">
-              {TRIG_KEYS.map((k, idx) => (
-                <button
-                  key={`trig-${idx}-${k.label}`}
-                  type="button"
-                  onClick={() => handleSecondaryKeyClick(k)}
-                  className={`h-12 sm:h-[52px] rounded-xl border transition active:scale-95 flex items-center justify-center px-1 ${
-                    k.action === 'deg_rad'
-                      ? 'bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900 border-slate-800 dark:border-slate-200 text-xs font-bold'
-                      : getKeyButtonStyle(k.kind)
-                  }`}
-                >
-                  {k.action === 'deg_rad' ? angleMode : k.label}
-                </button>
-              ))}
+              {TRIG_KEYS.map((k, idx) => {
+                const dimmed = isVarSlot && !k.allowInVariableSlot;
+                return (
+                  <button
+                    key={`trig-${idx}-${k.label}`}
+                    type="button"
+                    disabled={dimmed}
+                    onMouseDown={preventFocusSteal}
+                    onClick={() => handleSecondaryKeyClick(k)}
+                    className={`h-[44px] sm:h-[49px] rounded-xl border transition active:scale-95 flex items-center justify-center px-1 touch-manipulation ${
+                      k.action === 'deg_rad'
+                        ? 'bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900 border-slate-800 dark:border-slate-200 text-xs font-bold'
+                        : getKeyButtonStyle(k.kind)
+                    } ${dimmed ? 'opacity-25 pointer-events-none' : ''}`}
+                  >
+                    {k.action === 'deg_rad' ? angleMode : k.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
         ) : activeTab === 'calculus' ? (
           <div className="grid grid-cols-5 gap-1.5">
-            {CALCULUS_KEYS.map((k, idx) => (
-              <button
-                key={`calc-${idx}-${k.label}`}
-                type="button"
-                onClick={() => handleSecondaryKeyClick(k)}
-                className={`h-12 sm:h-[52px] rounded-xl border transition active:scale-95 flex items-center justify-center ${getKeyButtonStyle(
-                  k.kind,
-                )}`}
-              >
-                {k.label}
-              </button>
-            ))}
+            {CALCULUS_KEYS.map((k, idx) => {
+              const dimmed = isVarSlot && !k.allowInVariableSlot;
+              return (
+                <button
+                  key={`calc-${idx}-${k.label}`}
+                  type="button"
+                  disabled={dimmed}
+                  onMouseDown={preventFocusSteal}
+                  onClick={() => handleSecondaryKeyClick(k)}
+                  className={`h-12 sm:h-[52px] rounded-xl border transition active:scale-95 flex items-center justify-center touch-manipulation ${getKeyButtonStyle(
+                    k.kind,
+                  )} ${dimmed ? 'opacity-25 pointer-events-none' : ''} ${
+                    isVarSlot && k.allowInVariableSlot
+                      ? 'ring-2 ring-slate-800/30 dark:ring-slate-200/40'
+                      : ''
+                  }`}
+                >
+                  {k.label}
+                </button>
+              );
+            })}
           </div>
         ) : (
           <div className="grid grid-cols-6 gap-1.5">
-            {FUNC_KEYS.map((k, idx) => (
-              <button
-                key={`func-${idx}-${k.label}`}
-                type="button"
-                onClick={() => handleSecondaryKeyClick(k)}
-                className={`h-12 sm:h-[52px] rounded-xl border transition active:scale-95 flex items-center justify-center px-1 ${getKeyButtonStyle(
-                  k.kind,
-                )}`}
-              >
-                {k.label}
-              </button>
-            ))}
+            {FUNC_KEYS.map((k, idx) => {
+              const dimmed = isVarSlot && !k.allowInVariableSlot;
+              return (
+                <button
+                  key={`func-${idx}-${k.label}`}
+                  type="button"
+                  disabled={dimmed}
+                  onMouseDown={preventFocusSteal}
+                  onClick={() => handleSecondaryKeyClick(k)}
+                  className={`h-12 sm:h-[52px] rounded-xl border transition active:scale-95 flex items-center justify-center px-1 touch-manipulation ${getKeyButtonStyle(
+                    k.kind,
+                  )} ${dimmed ? 'opacity-25 pointer-events-none' : ''}`}
+                >
+                  {k.label}
+                </button>
+              );
+            })}
           </div>
         )}
       </div>

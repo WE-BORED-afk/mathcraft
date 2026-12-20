@@ -9,13 +9,13 @@ export default defineConfig({
     tailwindcss(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png'],
+      includeManifestIcons: false,
       manifest: {
         name: 'MathCraft — เครื่องคิดเลขคณิตศาสตร์',
         short_name: 'MathCraft',
         description: 'เครื่องคิดเลขคณิตศาสตร์เชิงสัญลักษณ์ ออฟไลน์ 100% แสดงวิธีทำภาษาไทยและกราฟ 2 มิติ',
-        theme_color: '#0f172a',
-        background_color: '#0b1120',
+        theme_color: '#f5f6f8',
+        background_color: '#f5f6f8',
         display: 'standalone',
         lang: 'th',
         start_url: '/',
@@ -34,13 +34,13 @@ export default defineConfig({
             src: '/icons/icon.svg',
             sizes: 'any',
             type: 'image/svg+xml',
-            purpose: 'any maskable',
+            purpose: 'any',
           },
         ],
       },
       workbox: {
         maximumFileSizeToCacheInBytes: 32 * 1024 * 1024,
-        globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,ttf}'],
+        globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,woff,woff2,ttf,wasm,zip,json,whl}'],
         runtimeCaching: [
           {
             urlPattern: ({ url }) => url.pathname.startsWith('/pyodide/'),

@@ -16,6 +16,19 @@ const MAX_HISTORY_ITEMS = 200;
 
 export type ThemeMode = 'dark' | 'light';
 
+type SolveResultWithAngle = SolveResult & { angleMode?: AngleMode };
+
+interface SympyStateEntry {
+  result: SolveResultWithAngle;
+  requestLatex: string;
+  angleMode: AngleMode;
+}
+
+type SympyClientCompat = typeof sympyClient & {
+  retry?: () => Promise<void> | void;
+  onStatus?: (listener: (status: WorkerStatus, error?: string) => void) => () => void;
+};
+
 interface SavedSettings {
   theme: ThemeMode;
   angleMode: AngleMode;
@@ -58,14 +71,24 @@ export function useCalculatorStore() {
   const [workerStatus, setWorkerStatus] = useState<WorkerStatus>('loading');
   const [workerError, setWorkerError] = useState<string | undefined>(undefined);
 
-  const [fastResult, setFastResult] = useState<SolveResult | null>(null);
-  const [sympyResult, setSympyResult] = useState<SolveResult | null>(null);
+  const [fastResult, setFastResult] = useState<SolveResultWithAngle | null>(null);
+  const [sympyState, setSympyState] = useState<SympyStateEntry | null>(null);
   const [isSolving, setIsSolving] = useState<boolean>(false);
   const [selectedMethodId, setSelectedMethodId] = useState<string>('');
   const [history, setHistory] = useState<HistoryItem[]>(() => loadHistory());
 
   const solveVersionRef = useRef(0);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastDispatchedRef = useRef<{ latex: string; angleMode: AngleMode } | null>(null);
+  const workerStatusRef = useRef<WorkerStatus>(workerStatus);
+  workerStatusRef.current = workerStatus;
+
+  const clearDebounce = useCallback(() => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -73,6 +96,10 @@ export function useCalculatorStore() {
       root.classList.add('dark');
     } else {
       root.classList.remove('dark');
+    }
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta) {
+      themeMeta.setAttribute('content', theme === 'dark' ? '#13161d' : '#f5f6f8');
     }
     try {
       localStorage.setItem(
@@ -93,8 +120,14 @@ export function useCalculatorStore() {
   }, [history]);
 
   useEffect(() => {
-    sympyClient.init();
-    return sympyClient.subscribeStatus((status, err) => {
+    const client = sympyClient as SympyClientCompat;
+    client.init();
+    const subscribe = client.subscribeStatus
+      ? client.subscribeStatus.bind(client)
+      : client.onStatus?.bind(client);
+    if (!subscribe) return;
+    return subscribe((status, err) => {
+      workerStatusRef.current = status;
       setWorkerStatus(status);
       setWorkerError(err);
     });
@@ -142,25 +175,57 @@ export function useCalculatorStore() {
     async (targetLatex: string, targetAngle: AngleMode, saveToHistory = false) => {
       const norm = normalizeLatex(targetLatex);
       if (!norm) {
+        solveVersionRef.current += 1;
+        lastDispatchedRef.current = null;
         setFastResult(null);
-        setSympyResult(null);
+        setSympyState(null);
         setIsSolving(false);
         return;
       }
 
-      const instant = evaluateFast(norm, targetAngle);
+      const rawInstant = evaluateFast(norm, targetAngle);
+      const instant: SolveResultWithAngle | null = rawInstant
+        ? { ...rawInstant, angleMode: targetAngle }
+        : null;
       setFastResult(instant);
 
+      // Guard: never send to SymPy when worker is not ready (preserves fastResult on error/loading)
+      if (workerStatusRef.current !== 'ready') {
+        setIsSolving(false);
+        if (saveToHistory && instant && instant.ok) {
+          addHistoryItem(instant, targetAngle);
+        }
+        return;
+      }
+
+      lastDispatchedRef.current = { latex: norm, angleMode: targetAngle };
       const reqVersion = ++solveVersionRef.current;
       setIsSolving(true);
 
-      const res = await sympyClient.solve(norm, targetAngle);
+      const rawRes = (await sympyClient.solve(norm, targetAngle)) as SolveResultWithAngle;
       if (reqVersion !== solveVersionRef.current) return;
 
+      const res: SolveResultWithAngle = {
+        ...rawRes,
+        angleMode: rawRes.angleMode ?? targetAngle,
+      };
+
       setIsSolving(false);
-      setSympyResult(res);
-      if (res.ok && res.methods.length > 0) {
-        setSelectedMethodId(res.methods[0].id);
+      // Ignore superseded/cancelled worker responses (empty errorTh)
+      if (!res.ok && !res.errorTh) return;
+      // If worker errored out mid-request while fastResult is valid, don't clobber fastResult
+      if (!res.ok && workerStatusRef.current !== 'ready' && instant && instant.ok) {
+        if (saveToHistory) {
+          addHistoryItem(instant, targetAngle);
+        }
+        return;
+      }
+
+      setSympyState({ result: res, requestLatex: norm, angleMode: targetAngle });
+      if (res.ok) {
+        if (res.methods.length > 0) {
+          setSelectedMethodId(res.methods[0].id);
+        }
         if (saveToHistory) {
           addHistoryItem(res, targetAngle);
         }
@@ -171,77 +236,99 @@ export function useCalculatorStore() {
 
   // Auto-solve debounce (~450ms) when user types & SymPy worker is ready
   useEffect(() => {
-    if (debounceTimerRef.current) {
-      clearTimeout(debounceTimerRef.current);
-    }
+    clearDebounce();
     const norm = normalizeLatex(latex);
     if (!norm) {
+      solveVersionRef.current += 1;
+      lastDispatchedRef.current = null;
       setFastResult(null);
-      setSympyResult(null);
+      setSympyState(null);
       setIsSolving(false);
       return;
     }
     if (workerStatus !== 'ready') return;
 
+    // Skip duplicate solve if an explicit action already dispatched this exact (latex, angleMode)
+    if (
+      lastDispatchedRef.current &&
+      lastDispatchedRef.current.latex === norm &&
+      lastDispatchedRef.current.angleMode === angleMode
+    ) {
+      return;
+    }
+
     debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
       void solveExpression(norm, angleMode, false);
     }, 450);
 
     return () => {
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-      }
+      clearDebounce();
     };
-  }, [latex, angleMode, workerStatus, solveExpression]);
+  }, [latex, angleMode, workerStatus, solveExpression, clearDebounce]);
 
   const setLatex = useCallback(
     (nextLatex: string) => {
+      clearDebounce();
+      const norm = normalizeLatex(nextLatex);
+      solveVersionRef.current += 1;
+      lastDispatchedRef.current = null;
+      setIsSolving(false);
       setLatexState(nextLatex);
-      const instant = evaluateFast(nextLatex, angleMode);
-      setFastResult(instant);
-      if (!normalizeLatex(nextLatex)) {
-        setSympyResult(null);
-      }
+
+      const rawInstant = evaluateFast(nextLatex, angleMode);
+      setFastResult(rawInstant ? { ...rawInstant, angleMode } : null);
+      setSympyState((prev) =>
+        prev && norm && prev.requestLatex === norm && prev.angleMode === angleMode ? prev : null,
+      );
     },
-    [angleMode],
+    [angleMode, clearDebounce],
   );
+
+  const clearAll = useCallback(() => {
+    clearDebounce();
+    solveVersionRef.current += 1;
+    lastDispatchedRef.current = null;
+    setLatexState('');
+    setFastResult(null);
+    setSympyState(null);
+    setIsSolving(false);
+    setSelectedMethodId('');
+  }, [clearDebounce]);
 
   const solveCurrent = useCallback(
     (overrideLatex?: string) => {
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-      }
+      clearDebounce();
       const target = overrideLatex !== undefined ? overrideLatex : latex;
       if (overrideLatex !== undefined) {
         setLatexState(overrideLatex);
+        setSympyState(null);
       }
       void solveExpression(target, angleMode, true);
     },
-    [latex, angleMode, solveExpression],
+    [latex, angleMode, solveExpression, clearDebounce],
   );
-
-  const saveCurrentToHistory = useCallback(() => {
-    if (sympyResult && sympyResult.ok) {
-      addHistoryItem(sympyResult, angleMode);
-    } else if (fastResult && fastResult.ok) {
-      addHistoryItem(fastResult, angleMode);
-    }
-  }, [sympyResult, fastResult, angleMode, addHistoryItem]);
 
   const toggleTheme = useCallback(() => {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
   const toggleAngleMode = useCallback(() => {
-    setAngleMode((prev) => {
-      const next: AngleMode = prev === 'DEG' ? 'RAD' : 'DEG';
-      setFastResult(evaluateFast(latex, next));
-      if (normalizeLatex(latex) && workerStatus === 'ready') {
-        void solveExpression(latex, next, false);
-      }
-      return next;
-    });
-  }, [latex, workerStatus, solveExpression]);
+    clearDebounce();
+    const next: AngleMode = angleMode === 'DEG' ? 'RAD' : 'DEG';
+    solveVersionRef.current += 1;
+    lastDispatchedRef.current = null;
+    setAngleMode(next);
+    setSympyState(null);
+    setIsSolving(false);
+
+    const rawInstant = evaluateFast(latex, next);
+    setFastResult(rawInstant ? { ...rawInstant, angleMode: next } : null);
+
+    if (normalizeLatex(latex) && workerStatusRef.current === 'ready') {
+      void solveExpression(latex, next, false);
+    }
+  }, [angleMode, latex, solveExpression, clearDebounce]);
 
   const toggleDetailedMode = useCallback(() => {
     setDetailedMode((prev) => !prev);
@@ -263,17 +350,55 @@ export function useCalculatorStore() {
 
   const loadFromHistory = useCallback(
     (item: HistoryItem) => {
+      clearDebounce();
+      solveVersionRef.current += 1;
+      lastDispatchedRef.current = null;
       setAngleMode(item.angleMode);
       setLatexState(item.latex);
+      setSympyState(null);
       void solveExpression(item.latex, item.angleMode, false);
     },
-    [solveExpression],
+    [solveExpression, clearDebounce],
   );
 
-  const activeResult =
-    sympyResult && sympyResult.inputLatex === normalizeLatex(latex)
-      ? sympyResult
-      : fastResult;
+  const retryWorker = useCallback(() => {
+    lastDispatchedRef.current = null;
+    setWorkerError(undefined);
+    const client = sympyClient as SympyClientCompat;
+    if (typeof client.retry === 'function') {
+      void client.retry();
+    } else {
+      client.init();
+    }
+  }, []);
+
+  const normalizedLatex = normalizeLatex(latex);
+  const sympyResult = sympyState?.result ?? null;
+
+  const matchedSympyResult =
+    sympyState &&
+    normalizedLatex.length > 0 &&
+    sympyState.requestLatex === normalizedLatex &&
+    sympyState.angleMode === angleMode &&
+    (!sympyState.result.angleMode || sympyState.result.angleMode === angleMode)
+      ? sympyState.result
+      : null;
+
+  const matchedFastResult =
+    fastResult &&
+    normalizedLatex.length > 0 &&
+    fastResult.inputLatex === normalizedLatex &&
+    (!fastResult.angleMode || fastResult.angleMode === angleMode)
+      ? fastResult
+      : null;
+
+  const activeResult: SolveResult | null = matchedSympyResult ?? matchedFastResult;
+
+  const saveCurrentToHistory = useCallback(() => {
+    if (activeResult && activeResult.ok) {
+      addHistoryItem(activeResult, angleMode);
+    }
+  }, [activeResult, angleMode, addHistoryItem]);
 
   const detectedDomain = classifyLatexInput(latex);
   const detectedDomainLabelTh = DOMAIN_LABELS_TH[detectedDomain];
@@ -281,6 +406,7 @@ export function useCalculatorStore() {
   return {
     latex,
     setLatex,
+    clearAll,
     solveCurrent,
     saveCurrentToHistory,
     theme,
@@ -291,6 +417,7 @@ export function useCalculatorStore() {
     toggleDetailedMode,
     workerStatus,
     workerError,
+    retryWorker,
     isSolving,
     fastResult,
     sympyResult,

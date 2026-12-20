@@ -2,9 +2,22 @@
 <html lang="th">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-    <meta name="theme-color" content="#0f172a" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f5f6f8" />
     <meta name="description" content="MathCraft — เครื่องคิดเลขคณิตศาสตร์เชิงสัญลักษณ์ ออฟไลน์ 100% แสดงวิธีทำทีละขั้นภาษาไทยและกราฟ 2 มิติ" />
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('mathcraft_settings_v2');
+          var isDark = raw && JSON.parse(raw).theme === 'dark';
+          if (isDark) {
+            document.documentElement.classList.add('dark');
+            var meta = document.querySelector('meta[name="theme-color"]');
+            if (meta) meta.setAttribute('content', '#13161d');
+          }
+        } catch (e) {}
+      })();
+    </script>
     <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
     <link rel="apple-touch-icon" href="/icons/icon-192.png" />
     <title>MathCraft — เครื่องคิดเลขคณิตศาสตร์</title>

@@ -13,14 +13,17 @@ from sympy import (
     Gt,
     I,
     Integral,
+    Intersection,
     Le,
     Limit,
+    Lt,
     Matrix,
     Mul,
     Ne,
     Number,
     Poly,
     Pow,
+    Product,
     Rational,
     S,
     Sum,
@@ -50,12 +53,14 @@ from sympy import (
     factor,
     factorial,
     integrate,
-    latex as sp_latex,
+    latex as _sp_latex,
     limit as sp_limit,
     linsolve,
     log,
     oo,
     pi,
+    product as sp_product,
+    real_root,
     root as sp_root,
     sec,
     sech,
@@ -69,6 +74,11 @@ from sympy import (
     tan,
     tanh,
 )
+
+
+def sp_latex(expr: Any, **kwargs: Any) -> str:
+    kwargs.setdefault("ln_notation", True)
+    return _sp_latex(expr, **kwargs)
 
 DOMAIN_LABELS_TH = {
     "arithmetic": "เลขคณิตและพื้นฐาน",
@@ -84,13 +94,72 @@ DOMAIN_LABELS_TH = {
 # 1. Pure-Python LaTeX Normalization & Recursive-Descent Parser
 # ---------------------------------------------------------------------------
 
+def read_latex_arg(s: str, idx: int) -> Optional[Tuple[str, int]]:
+    """Read a single LaTeX argument: brace-balanced `{...}`, a `\\cmd`, or a single atom char."""
+    n = len(s)
+    while idx < n and s[idx] == " ":
+        idx += 1
+    if idx >= n:
+        return None
+    if s[idx] == "{":
+        try:
+            return read_braced(s, idx)
+        except ValueError:
+            return None
+    if s[idx] == "\\":
+        j = idx + 1
+        while j < n and s[j].isalpha():
+            j += 1
+        if j == idx + 1:
+            return None
+        return s[idx:j], j
+    if s[idx] in ("}", ")", "]"):
+        return None
+    return s[idx], idx + 1
+
+
+def replace_mixed_fractions(s: str) -> str:
+    """Convert mixed fractions like `1\\:\\frac{2}{3}`, `2\\:\\frac12`, or `1\\:\\frac{\\sqrt{4}}{3}`."""
+    pattern = re.compile(r"(\d+)\s*\\:\s*\\(?:d|t)?frac(?![a-zA-Z])")
+    out: List[str] = []
+    last_idx = 0
+    pos = 0
+    while True:
+        m = pattern.search(s, pos)
+        if not m:
+            break
+        whole = m.group(1)
+        arg_a = read_latex_arg(s, m.end())
+        if arg_a is None:
+            pos = m.end()
+            continue
+        arg_b = read_latex_arg(s, arg_a[1])
+        if arg_b is None:
+            pos = m.end()
+            continue
+        out.append(s[last_idx : m.start()])
+        out.append(f"(({whole})+\\frac{{{arg_a[0]}}}{{{arg_b[0]}}})")
+        last_idx = arg_b[1]
+        pos = last_idx
+    if last_idx == 0:
+        return s
+    out.append(s[last_idx:])
+    return "".join(out)
+
+
 def normalize_latex(raw: str) -> str:
     s = raw.strip()
     if not s:
         return ""
     s = re.sub(r"\\placeholder\{[^}]*\}", "", s)
-    # Convert mixed fractions like 1\:\frac{2}{3} into ((1)+\frac{2}{3}) before stripping \:
-    s = re.sub(r"(\d+)\s*\\:\s*\\d?frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}", r"((\1)+\\frac{\2}{\3})", s)
+    # Unwrap \left\{\begin{cases}...\end{cases}\right. BEFORE stripping \left/\right
+    s = re.sub(
+        r"\\left\s*\\\{\s*\\begin\{cases\}([\s\S]*?)\\end\{cases\}\s*\\right\s*\.",
+        r"\\begin{cases}\1\\end{cases}",
+        s,
+    )
+    # Convert mixed fractions (both braced/nested and unbraced MathLive output like 2\:\frac12)
+    s = replace_mixed_fractions(s)
     s = re.sub(r"\\[,;:!]", " ", s)
     s = re.sub(r"\\left\s*", "", s)
     s = re.sub(r"\\right\s*", "", s)
@@ -163,6 +232,22 @@ FUNC_CMDS = {
 }
 
 
+GREEK_SYMBOLS = {
+    "alpha", "beta", "gamma", "delta", "epsilon", "varepsilon", "zeta", "eta",
+    "theta", "vartheta", "iota", "kappa", "lambda", "mu", "nu", "xi",
+    "rho", "varrho", "sigma", "varsigma", "tau", "upsilon", "phi", "varphi",
+    "chi", "psi", "omega",
+    "Gamma", "Delta", "Theta", "Lambda", "Xi", "Pi", "Sigma", "Upsilon", "Phi", "Psi", "Omega",
+}
+
+SKIP_CMDS = {
+    "quad", "qquad", "enspace", "space", "thinspace", "medspace", "thickspace",
+    "displaystyle", "textstyle", "scriptstyle", "scriptscriptstyle",
+    "big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr",
+    "limits", "nolimits",
+}
+
+
 def tokenize_latex(s: str) -> List[Token]:
     tokens: List[Token] = []
     i = 0
@@ -214,8 +299,10 @@ def tokenize_latex(s: str) -> List[Token]:
             if not cmd:
                 i += 1
                 continue
-            if cmd in ("cdot", "times"):
+            if cmd == "cdot":
                 tokens.append(Token("OP", "*"))
+            elif cmd == "times":
+                tokens.append(Token("OP", "×"))
             elif cmd == "div":
                 tokens.append(Token("OP", "/"))
             elif cmd in ("le", "leq"):
@@ -233,20 +320,40 @@ def tokenize_latex(s: str) -> List[Token]:
             elif cmd == "circ":
                 tokens.append(Token("CONST", "deg"))
             elif cmd in ("frac", "dfrac", "tfrac"):
+                arg_a = read_latex_arg(s, j)
+                if arg_a is not None:
+                    arg_b = read_latex_arg(s, arg_a[1])
+                    if arg_b is not None:
+                        tokens.append(Token("CMD", "frac"))
+                        tokens.append(Token("DELIM", "{"))
+                        tokens.extend(tokenize_latex(arg_a[0]))
+                        tokens.append(Token("DELIM", "}"))
+                        tokens.append(Token("DELIM", "{"))
+                        tokens.extend(tokenize_latex(arg_b[0]))
+                        tokens.append(Token("DELIM", "}"))
+                        i = arg_b[1]
+                        continue
                 tokens.append(Token("CMD", "frac"))
             elif cmd == "binom":
                 tokens.append(Token("CMD", "binom"))
             elif cmd == "vec":
                 tokens.append(Token("CMD", "vec"))
-            elif cmd in ("int", "lim", "sum"):
+            elif cmd in ("int", "lim", "sum", "prod"):
                 tokens.append(Token("CALC", cmd))
             elif cmd in ("top",):
                 tokens.append(Token("IDENT", "T"))
             elif cmd in FUNC_CMDS:
                 tokens.append(Token("FUNC", cmd))
-            else:
-                # Unknown command treat as identifier or skip formatting
+            elif cmd in GREEK_SYMBOLS:
                 tokens.append(Token("IDENT", cmd))
+            elif cmd in SKIP_CMDS:
+                pass
+            elif cmd in ("pm", "mp"):
+                raise ValueError(f"ยังไม่รองรับเครื่องหมาย \\{cmd} ในนิพจน์เดียว กรุณาแยกคำนวณกรณี + และ -")
+            elif cmd == "partial":
+                raise ValueError("ยังไม่รองรับอนุพันธ์ย่อย (\\partial) กรุณาใช้อนุพันธ์ปกติ \\frac{d}{dx}")
+            else:
+                raise ValueError(f"ไม่รองรับคำสั่ง LaTeX '\\{cmd}'")
             i = j
             continue
 
@@ -294,19 +401,29 @@ def tokenize_latex(s: str) -> List[Token]:
 
 
 class LatexParser:
-    def __init__(self, tokens: List[Token], angle_mode: str = "RAD"):
+    def __init__(
+        self,
+        tokens: List[Token],
+        angle_mode: str = "RAD",
+        bound_vars: Optional[set] = None,
+    ):
         self.tokens = tokens
         self.pos = 0
         self.angle_mode = angle_mode
+        self.bound_vars = set(bound_vars) if bound_vars else set()
+        self.in_abs_depth = 0
         self.used_trig_or_log = False
         self.used_matrix = False
         self.used_calculus = False
+        self.used_cross_product = False
 
     def peek(self, offset: int = 0) -> Optional[Token]:
         idx = self.pos + offset
         return self.tokens[idx] if 0 <= idx < len(self.tokens) else None
 
     def consume(self) -> Token:
+        if self.pos >= len(self.tokens):
+            raise ValueError("นิพจน์ไม่สมบูรณ์")
         tok = self.tokens[self.pos]
         self.pos += 1
         return tok
@@ -343,19 +460,23 @@ class LatexParser:
             return True
         if tok.kind == "DELIM" and tok.value in ("(", "{", "["):
             return True
+        if tok.kind == "DELIM" and tok.value == "|" and self.in_abs_depth == 0:
+            return True
         return False
 
     def parse_mul_div(self) -> Any:
         left = self.parse_unary()
         while True:
             tok = self.peek()
-            if tok and tok.kind == "OP" and tok.value in ("*", "/"):
+            if tok and tok.kind == "OP" and tok.value in ("*", "/", "×"):
                 op = self.consume().value
                 right = self.parse_unary()
                 if op == "*":
-                    left = self._apply_mul(left, right)
+                    left = self._apply_mul(left, right, is_cross=False)
+                elif op == "×":
+                    left = self._apply_mul(left, right, is_cross=True)
                 else:
-                    if isinstance(left, Matrix) or isinstance(right, Matrix):
+                    if isinstance(right, Matrix):
                         raise ValueError("ไม่สามารถหารด้วยเมทริกซ์โดยตรงได้")
                     left = left / right
             elif self._starts_implicit_factor():
@@ -363,7 +484,7 @@ class LatexParser:
                 if self._looks_like_dx():
                     break
                 right = self.parse_unary()
-                left = self._apply_mul(left, right)
+                left = self._apply_mul(left, right, is_cross=False)
             else:
                 break
         return left
@@ -379,10 +500,13 @@ class LatexParser:
             and t1.kind == "IDENT"
         )
 
-    def _apply_mul(self, left: Any, right: Any) -> Any:
+    def _apply_mul(self, left: Any, right: Any, is_cross: bool = False) -> Any:
         if isinstance(left, Matrix) and isinstance(right, Matrix):
-            # Vector dot product if both are column/row vectors with matching shape and caller used *
-            if left.shape == right.shape and (left.cols == 1 or left.rows == 1):
+            if is_cross and sorted(left.shape) == [1, 3] and sorted(right.shape) == [1, 3]:
+                self.used_cross_product = True
+                return left.reshape(3, 1).cross(right.reshape(3, 1))
+            # Vector dot product if both are column/row vectors with matching shape and caller used * / \cdot
+            if not is_cross and left.shape == right.shape and (left.cols == 1 or left.rows == 1):
                 if left.rows == right.rows and left.cols == 1:
                     return left.dot(right)
                 if left.rows == 1 and right.rows == 1:
@@ -412,10 +536,23 @@ class LatexParser:
                 break
         return base
 
+    def _consume_primary_postfix(self, base: Any) -> Any:
+        while True:
+            tok = self.peek()
+            if tok and tok.kind == "OP" and tok.value == "!":
+                self.consume()
+                base = factorial(base)
+            elif tok and tok.kind == "OP" and tok.value == "%":
+                self.consume()
+                base = base / 100
+            else:
+                break
+        return base
+
     def parse_power(self) -> Any:
-        base = self.parse_primary()
+        base = self._consume_primary_postfix(self.parse_primary())
         if self.match("OP", "^"):
-            # Handle A^{-1} and A^{T} for matrices
+            # Handle A^{-1}, A^-1, A^{T}, and A^T for matrices
             if isinstance(base, Matrix):
                 exp_tok = self.peek()
                 if exp_tok and exp_tok.kind == "DELIM" and exp_tok.value == "{":
@@ -448,6 +585,22 @@ class LatexParser:
                     if not self.match("DELIM", "}"):
                         raise ValueError("ขาด '}' ในเลขชี้กำลัง")
                     return base ** exp_val
+                if exp_tok and exp_tok.kind == "IDENT" and exp_tok.value == "T":
+                    self.consume()
+                    return base.T
+                if (
+                    exp_tok
+                    and exp_tok.kind == "OP"
+                    and exp_tok.value == "-"
+                    and self.match_ahead(1, "NUM", "1")
+                ):
+                    self.consume()
+                    self.consume()
+                    if base.rows != base.cols:
+                        raise ValueError("เมทริกซ์ที่จะหาอินเวอร์สต้องเป็นเมทริกซ์จัตุรัส")
+                    if base.det() == 0:
+                        raise ValueError("เมทริกซ์นี้เป็นเอกฐาน (det = 0) จึงไม่มีอินเวอร์ส")
+                    return base.inv()
                 exp_val = self.parse_unary()
                 return base ** exp_val
 
@@ -508,6 +661,8 @@ class LatexParser:
                 self.used_matrix = True
                 mat = self._parse_matrix_body(body)
                 if env_name == "vmatrix":
+                    if mat.rows != mat.cols:
+                        raise ValueError("เมทริกซ์ที่จะหาค่าดีเทอร์มิแนนต์ต้องเป็นเมทริกซ์จัตุรัส")
                     return mat.det()
                 return mat
             raise ValueError(f"ไม่รองรับสภาพแวดล้อม \\begin{{{env_name}}}")
@@ -539,12 +694,16 @@ class LatexParser:
                 return self._parse_limit()
             if calc_cmd == "sum":
                 return self._parse_sum()
+            if calc_cmd == "prod":
+                return self._parse_prod()
 
         if tok.kind == "FUNC":
             return self._parse_function()
 
         if tok.kind == "IDENT":
             name = self.consume().value
+            if name in self.bound_vars:
+                return Symbol(name, real=True)
             if name == "e":
                 return E
             if name == "i":
@@ -572,10 +731,14 @@ class LatexParser:
                 return expr
             if tok.value == "|":
                 self.consume()
-                expr = self.parse_expression()
-                if not self.match("DELIM", "|"):
-                    raise ValueError("เครื่องหมายค่าสัมบูรณ์ '|' ไม่ครบคู่")
-                return Abs(expr)
+                self.in_abs_depth += 1
+                try:
+                    expr = self.parse_expression()
+                    if not self.match("DELIM", "|"):
+                        raise ValueError("เครื่องหมายค่าสัมบูรณ์ '|' ไม่ครบคู่")
+                    return Abs(expr)
+                finally:
+                    self.in_abs_depth -= 1
 
         raise ValueError(f"ไม่เข้าใจสัญลักษณ์ '{tok.value}'")
 
@@ -596,8 +759,11 @@ class LatexParser:
                 if not cell:
                     raise ValueError("มีช่องว่างในเมทริกซ์ที่ยังไม่ได้กรอกค่า")
                 sub_tokens = tokenize_latex(cell)
-                sub_parser = LatexParser(sub_tokens, self.angle_mode)
-                row_vals.append(sub_parser.parse_expression())
+                sub_parser = LatexParser(sub_tokens, self.angle_mode, self.bound_vars)
+                val = sub_parser.parse_expression()
+                if sub_parser.pos < len(sub_tokens):
+                    raise ValueError("มีสัญลักษณ์ส่วนเกินภายในสมาชิกเมทริกซ์")
+                row_vals.append(val)
             matrix_rows.append(row_vals)
         return Matrix(matrix_rows)
 
@@ -612,6 +778,15 @@ class LatexParser:
                     raise ValueError("ขาด ']' ในรากที่ n")
             arg = self.parse_braced_or_single_expr()
             if order is not None:
+                if (
+                    order.is_Integer
+                    and int(order) > 0
+                    and int(order) % 2 == 1
+                    and arg.is_Number
+                    and arg.is_real
+                    and arg < 0
+                ):
+                    return real_root(arg, int(order))
                 return sp_root(arg, order)
             return sqrt(arg)
 
@@ -745,7 +920,7 @@ class LatexParser:
             if not self.match("DELIM", "}"):
                 raise ValueError("ขาด '}' หลังอาร์กิวเมนต์ฟังก์ชัน")
             return arg
-        return self.parse_power()
+        return self.parse_unary()
 
     def _try_check_derivative_frac(self) -> bool:
         """Peek ahead from after '\\frac' to see if it matches {d}{dx} or {d^n}{dx^n}."""
@@ -774,6 +949,20 @@ class LatexParser:
                 return False
             var_tok = self.peek()
             if not var_tok or var_tok.kind != "IDENT":
+                return False
+            self.consume()
+            if self.match("OP", "^"):
+                if self.match("DELIM", "{"):
+                    while self.peek() and not (self.peek().kind == "DELIM" and self.peek().value == "}"):
+                        self.consume()
+                    if not self.match("DELIM", "}"):
+                        return False
+                elif self.peek() and self.peek().kind == "NUM":
+                    self.consume()
+                else:
+                    return False
+            # Verify closing brace so \frac{d}{dx + 1} is NOT misread as a derivative
+            if not self.match("DELIM", "}"):
                 return False
             return True
         finally:
@@ -805,9 +994,63 @@ class LatexParser:
                 self.consume()
         self.match("DELIM", "}")
 
-        target = self.parse_braced_or_single_expr()
+        was_bound = var_name in self.bound_vars
+        self.bound_vars.add(var_name)
+        try:
+            tok = self.peek()
+            if tok and tok.kind == "DELIM" and tok.value in ("(", "{"):
+                target = self.parse_braced_or_single_expr()
+            else:
+                # Support unparenthesized derivatives like \frac{d}{dx} x^2 or \frac{d}{dx} 2x
+                target = self.parse_mul_div()
+        finally:
+            if not was_bound:
+                self.bound_vars.discard(var_name)
         var = Symbol(var_name, real=True)
         return sp.Derivative(target, (var, order))
+
+    def _extract_dx_from_frac_integrand(self, integrand_tokens: List[Token]) -> Optional[Tuple[List[Token], str]]:
+        """Handle integrals like \\int \\frac{dx}{x} or \\int \\frac{2\\,dt}{t+1}."""
+        if len(integrand_tokens) < 6:
+            return None
+        if not (
+            integrand_tokens[0].kind == "CMD"
+            and integrand_tokens[0].value == "frac"
+            and integrand_tokens[1].kind == "DELIM"
+            and integrand_tokens[1].value == "{"
+        ):
+            return None
+        depth = 0
+        num_end = -1
+        for idx in range(1, len(integrand_tokens)):
+            t = integrand_tokens[idx]
+            if t.kind == "DELIM" and t.value == "{":
+                depth += 1
+            elif t.kind == "DELIM" and t.value == "}":
+                depth -= 1
+                if depth == 0:
+                    num_end = idx
+                    break
+        if num_end == -1:
+            return None
+        num_tokens = integrand_tokens[2:num_end]
+        if (
+            len(num_tokens) >= 2
+            and num_tokens[-2].kind == "IDENT"
+            and num_tokens[-2].value == "d"
+            and num_tokens[-1].kind == "IDENT"
+        ):
+            var_name = num_tokens[-1].value
+            remaining_num = num_tokens[:-2]
+            if not remaining_num:
+                remaining_num = [Token("NUM", "1")]
+            new_tokens = (
+                integrand_tokens[:2]
+                + remaining_num
+                + integrand_tokens[num_end:]
+            )
+            return new_tokens, var_name
+        return None
 
     def _parse_integral(self) -> Any:
         lower = None
@@ -822,6 +1065,7 @@ class LatexParser:
         integrand_tokens: List[Token] = []
         depth = 0
         var_name = "x"
+        found_dx = False
         while self.pos < len(self.tokens):
             t = self.tokens[self.pos]
             if t.kind == "DELIM" and t.value in ("(", "{", "["):
@@ -840,6 +1084,7 @@ class LatexParser:
             ):
                 var_name = self.tokens[self.pos + 1].value
                 self.pos += 2
+                found_dx = True
                 break
 
             integrand_tokens.append(t)
@@ -848,8 +1093,21 @@ class LatexParser:
         if not integrand_tokens:
             raise ValueError("ไม่พบนิพจน์ภายในเครื่องหมายอินทิกรัล")
 
-        sub_parser = LatexParser(integrand_tokens, self.angle_mode)
+        if not found_dx:
+            frac_dx = self._extract_dx_from_frac_integrand(integrand_tokens)
+            if frac_dx is not None:
+                integrand_tokens, var_name = frac_dx
+
+        sub_parser = LatexParser(
+            integrand_tokens,
+            self.angle_mode,
+            self.bound_vars | {var_name},
+        )
         integrand = sub_parser.parse_expression()
+        if sub_parser.pos < len(integrand_tokens):
+            raise ValueError("มีสัญลักษณ์ส่วนเกินภายในเครื่องหมายอินทิกรัล")
+        if sub_parser.used_trig_or_log:
+            self.used_trig_or_log = True
         var = Symbol(var_name, real=True)
 
         if lower is not None and upper is not None:
@@ -863,6 +1121,8 @@ class LatexParser:
         if self.match("OP", "_"):
             if not self.match("DELIM", "{"):
                 raise ValueError("คาดหวัง '{x \\to a}' หลัง \\lim_")
+            if not self.peek() or self.peek().kind != "IDENT":
+                raise ValueError("คาดหวังตัวแปรหลัง '\\lim_{'")
             var_tok = self.consume()
             var = Symbol(var_tok.value, real=True)
             if not self.match("TO"):
@@ -870,6 +1130,7 @@ class LatexParser:
             # Parse point up to '}'
             pt_tokens: List[Token] = []
             depth = 0
+            found_close = False
             while self.pos < len(self.tokens):
                 t = self.tokens[self.pos]
                 if t.kind == "DELIM" and t.value == "{":
@@ -877,10 +1138,13 @@ class LatexParser:
                 elif t.kind == "DELIM" and t.value == "}":
                     if depth == 0:
                         self.pos += 1
+                        found_close = True
                         break
                     depth -= 1
                 pt_tokens.append(t)
                 self.pos += 1
+            if not found_close or not pt_tokens:
+                raise ValueError("ขอบเขตลิมิตไม่สมบูรณ์")
 
             # Check trailing + or - superscript in point e.g. 0^+ or 0^-
             if len(pt_tokens) >= 2 and pt_tokens[-2].kind == "OP" and pt_tokens[-2].value == "^":
@@ -902,24 +1166,35 @@ class LatexParser:
                 direction = pt_tokens[-2].value
                 pt_tokens = pt_tokens[:-4]
 
-            pt_parser = LatexParser(pt_tokens, self.angle_mode)
+            pt_parser = LatexParser(pt_tokens, self.angle_mode, self.bound_vars)
             point = pt_parser.parse_expression()
+            if pt_parser.pos < len(pt_tokens):
+                raise ValueError("จุดเป้าหมายของลิมิตมีสัญลักษณ์ส่วนเกิน")
 
-        body = self.parse_expression()
+        was_bound = var.name in self.bound_vars
+        self.bound_vars.add(var.name)
+        try:
+            body = self.parse_expression()
+        finally:
+            if not was_bound:
+                self.bound_vars.discard(var.name)
         return Limit(body, var, point, dir=direction)
 
-    def _parse_sum(self) -> Any:
-        var = Symbol("n", real=True)
+    def _parse_indexed_bounds(self, default_var: str = "n") -> Tuple[Symbol, Any, Any]:
+        var = Symbol(default_var, real=True)
         lower = S.One
         upper = Symbol("N", real=True)
         for _ in range(2):
             if self.match("OP", "_"):
                 if self.match("DELIM", "{"):
+                    if not self.peek() or self.peek().kind != "IDENT":
+                        raise ValueError("คาดหวังตัวแปรดัชนีในขอบเขตล่าง")
                     v_tok = self.consume()
                     var = Symbol(v_tok.value, real=True)
                     self.match("REL", "=")
                     low_tokens: List[Token] = []
                     depth = 0
+                    found_close = False
                     while self.pos < len(self.tokens):
                         t = self.tokens[self.pos]
                         if t.kind == "DELIM" and t.value == "{":
@@ -927,16 +1202,42 @@ class LatexParser:
                         elif t.kind == "DELIM" and t.value == "}":
                             if depth == 0:
                                 self.pos += 1
+                                found_close = True
                                 break
                             depth -= 1
                         low_tokens.append(t)
                         self.pos += 1
-                    lower = LatexParser(low_tokens, self.angle_mode).parse_expression()
+                    if not found_close or not low_tokens:
+                        raise ValueError("ขอบเขตล่างไม่สมบูรณ์")
+                    low_parser = LatexParser(low_tokens, self.angle_mode, self.bound_vars)
+                    lower = low_parser.parse_expression()
+                    if low_parser.pos < len(low_tokens):
+                        raise ValueError("ขอบเขตล่างมีสัญลักษณ์ส่วนเกิน")
             elif self.match("OP", "^"):
                 upper = self.parse_braced_or_single_expr()
+        return var, lower, upper
 
-        body = self.parse_expression()
+    def _parse_sum(self) -> Any:
+        var, lower, upper = self._parse_indexed_bounds("n")
+        was_bound = var.name in self.bound_vars
+        self.bound_vars.add(var.name)
+        try:
+            body = self.parse_expression()
+        finally:
+            if not was_bound:
+                self.bound_vars.discard(var.name)
         return Sum(body, (var, lower, upper))
+
+    def _parse_prod(self) -> Any:
+        var, lower, upper = self._parse_indexed_bounds("n")
+        was_bound = var.name in self.bound_vars
+        self.bound_vars.add(var.name)
+        try:
+            body = self.parse_expression()
+        finally:
+            if not was_bound:
+                self.bound_vars.discard(var.name)
+        return Product(body, (var, lower, upper))
 
 
 # ---------------------------------------------------------------------------
@@ -949,30 +1250,14 @@ def sympy_to_js(expr: Any, angle_mode: str = "RAD") -> Optional[str]:
         free = expr.free_symbols
         if not free.issubset({x}):
             return None
-        # Convert SymPy expr to Python/JS math string
-        s = sp.python(expr) if False else None  # unused
-        raw = str(expr)
-        # Replace SymPy functions with Math.* calls
-        replacements = [
-            (r"\bpi\b", "Math.PI"),
-            (r"\bE\b", "Math.E"),
-            (r"\bsin\b", "Math.sin"),
-            (r"\bcos\b", "Math.cos"),
-            (r"\btan\b", "Math.tan"),
-            (r"\basin\b", "Math.asin"),
-            (r"\bacos\b", "Math.acos"),
-            (r"\batan\b", "Math.atan"),
-            (r"\bsqrt\b", "Math.sqrt"),
-            (r"\bAbs\b", "Math.abs"),
-            (r"\blog\b", "Math.log"),
-            (r"\bexp\b", "Math.exp"),
-        ]
-        # Convert ** to Math.pow? Better use JS ** (supported in all modern browsers!)
-        # Wait: in JS, -x**2 is SyntaxError without parens -> wrap unary minus cleanly with sp.printing.jscode if available
+        if expr.has(I, oo, -oo, S.ComplexInfinity, S.NaN):
+            return None
         from sympy.printing.jscode import jscode
         js_str = jscode(expr)
-        # SymPy jscode produces Math.pow(x, 2), Math.sin(x), Math.PI, etc.
-        if "I" in js_str or "oo" in js_str or "zoo" in js_str or "nan" in js_str:
+        if not js_str or "Not supported" in js_str:
+            return None
+        # Check standalone imaginary/infinity/NaN tokens without matching "I" inside "Math.PI"
+        if re.search(r"\b(?:I|oo|zoo|nan|NaN)\b", js_str):
             return None
         return js_str
     except Exception:
@@ -992,6 +1277,125 @@ def _safe_float(val: Any) -> Optional[float]:
         return round(f, 6)
     except Exception:
         return None
+
+
+def _is_low_degree_rational(expr: Any, x: Symbol) -> bool:
+    """Return True only when expr is a polynomial/rational function of degree <= 4 (fast for symbolic solve)."""
+    try:
+        if not expr.is_rational_function(x):
+            return False
+        num, den = sp.fraction(sp.together(expr))
+        p_num = Poly(num, x) if num.has(x) else None
+        p_den = Poly(den, x) if den.has(x) else None
+        deg_num = p_num.degree() if p_num is not None else 0
+        deg_den = p_den.degree() if p_den is not None else 0
+        return deg_num <= 4 and deg_den <= 4
+    except Exception:
+        return False
+
+
+def _sample_roots_and_extrema(expr: Any, x: Symbol) -> Tuple[List[float], List[Tuple[float, float, str]]]:
+    """Fast numerical root & extremum finder on [-10, 10] for transcendental / high-degree curves."""
+    roots_found: List[float] = []
+    extrema_found: List[Tuple[float, float, str]] = []
+    try:
+        f_num = sp.lambdify(x, expr, "math")
+    except Exception:
+        return roots_found, extrema_found
+
+    def eval_f(xv: float) -> Optional[float]:
+        try:
+            v = f_num(xv)
+            if isinstance(v, complex):
+                if abs(v.imag) > 1e-9:
+                    return None
+                v = v.real
+            v = float(v)
+            if not math.isfinite(v) or abs(v) > 1e6:
+                return None
+            return v
+        except Exception:
+            return None
+
+    def bisect_root(a: float, b: float, fa: float, fb: float) -> Optional[float]:
+        for _ in range(28):
+            m = 0.5 * (a + b)
+            fm = eval_f(m)
+            if fm is None:
+                return None
+            if abs(fm) < 1e-9:
+                return m
+            if (fa < 0 < fm) or (fa > 0 > fm):
+                b, fb = m, fm
+            else:
+                a, fa = m, fm
+        m = 0.5 * (a + b)
+        fm = eval_f(m)
+        if fm is None or abs(fm) > 1e-2:
+            return None
+        return m
+
+    lo, hi, steps_n = -10.0, 10.0, 240
+    dx = (hi - lo) / steps_n
+    xs = [lo + k * dx for k in range(steps_n + 1)]
+    ys = [eval_f(xv) for xv in xs]
+
+    for k in range(steps_n):
+        y0, y1 = ys[k], ys[k + 1]
+        if y0 is None or y1 is None:
+            continue
+        if abs(y0) < 1e-9:
+            rx = round(xs[k], 6)
+            if not any(abs(rx - r) < 1e-3 for r in roots_found):
+                roots_found.append(rx)
+        elif (y0 < 0 < y1) or (y0 > 0 > y1):
+            # Avoid false root across a vertical asymptote jump
+            if abs(y1 - y0) < 200.0:
+                r = bisect_root(xs[k], xs[k + 1], y0, y1)
+                if r is not None:
+                    rx = 0.0 if abs(r) < 1e-7 else round(r, 6)
+                    if not any(abs(rx - prev) < 1e-3 for prev in roots_found):
+                        roots_found.append(rx)
+        if len(roots_found) >= 6:
+            break
+
+    # Local extrema via discrete slope sign changes + golden-section refinement
+    for k in range(1, steps_n):
+        ym, y0, yp = ys[k - 1], ys[k], ys[k + 1]
+        if ym is None or y0 is None or yp is None:
+            continue
+        if abs(y0 - ym) > 100.0 or abs(yp - y0) > 100.0:
+            continue
+        is_min = y0 < ym and y0 < yp
+        is_max = y0 > ym and y0 > yp
+        if not (is_min or is_max):
+            continue
+        a, b = xs[k - 1], xs[k + 1]
+        phi = (math.sqrt(5.0) - 1.0) / 2.0
+        for _ in range(22):
+            c1 = b - phi * (b - a)
+            c2 = a + phi * (b - a)
+            fc1 = eval_f(c1)
+            fc2 = eval_f(c2)
+            if fc1 is None or fc2 is None:
+                break
+            if (is_min and fc1 < fc2) or (is_max and fc1 > fc2):
+                b = c2
+            else:
+                a = c1
+        cx = 0.5 * (a + b)
+        cy = eval_f(cx)
+        if cy is None or abs(cy) > 1e4:
+            continue
+        cx_r = 0.0 if abs(cx) < 1e-6 else round(cx, 6)
+        cy_r = 0.0 if abs(cy) < 1e-6 else round(cy, 6)
+        if not any(abs(cx_r - e[0]) < 1e-2 for e in extrema_found):
+            kind_th = "จุดต่ำสุดสัมพัทธ์" if is_min else "จุดสูงสุดสัมพัทธ์"
+            extrema_found.append((cx_r, cy_r, kind_th))
+        if len(extrema_found) >= 4:
+            break
+
+    return roots_found, extrema_found
 
 
 def build_graph_for_univariate(expr: Any, label: str = "f(x)", extra_expr: Any = None, extra_label: str = "f'(x)") -> Optional[Dict[str, Any]]:
@@ -1018,38 +1422,45 @@ def build_graph_for_univariate(expr: Any, label: str = "f(x)", extra_expr: Any =
     except Exception:
         pass
 
-    # roots
-    try:
-        roots = solve(Eq(expr, 0), x)
-        for r in roots[:6]:
-            rx = _safe_float(r)
-            if rx is not None and abs(rx) < 1e4:
-                points.append({"x": rx, "y": 0.0, "kind": "root", "labelTh": f"จุดตัดแกน X ({rx:g}, 0)"})
-    except Exception:
-        pass
+    if _is_low_degree_rational(expr, x):
+        # Fast exact symbolic roots & extrema for polynomials / low-degree rational functions
+        try:
+            roots = solve(Eq(expr, 0), x)
+            for r in roots[:6]:
+                rx = _safe_float(r)
+                if rx is not None and abs(rx) < 1e4:
+                    points.append({"x": rx, "y": 0.0, "kind": "root", "labelTh": f"จุดตัดแกน X ({rx:g}, 0)"})
+        except Exception:
+            pass
 
-    # local extrema
-    try:
-        d1 = diff(expr, x)
-        d2 = diff(d1, x)
-        crits = solve(Eq(d1, 0), x)
-        for c in crits[:4]:
-            cx = _safe_float(c)
-            if cx is None or abs(cx) > 1e4:
-                continue
-            cy = _safe_float(expr.subs(x, c))
-            if cy is None or abs(cy) > 1e4:
-                continue
-            c2 = _safe_float(d2.subs(x, c))
-            kind_th = "จุดวิกฤต"
-            if c2 is not None:
-                if c2 > 0:
-                    kind_th = "จุดต่ำสุดสัมพัทธ์"
-                elif c2 < 0:
-                    kind_th = "จุดสูงสุดสัมพัทธ์"
+        try:
+            d1 = diff(expr, x)
+            d2 = diff(d1, x)
+            crits = solve(Eq(d1, 0), x)
+            for c in crits[:4]:
+                cx = _safe_float(c)
+                if cx is None or abs(cx) > 1e4:
+                    continue
+                cy = _safe_float(expr.subs(x, c))
+                if cy is None or abs(cy) > 1e4:
+                    continue
+                c2 = _safe_float(d2.subs(x, c))
+                kind_th = "จุดวิกฤต"
+                if c2 is not None:
+                    if c2 > 0:
+                        kind_th = "จุดต่ำสุดสัมพัทธ์"
+                    elif c2 < 0:
+                        kind_th = "จุดสูงสุดสัมพัทธ์"
+                points.append({"x": cx, "y": cy, "kind": "extremum", "labelTh": f"{kind_th} ({cx:g}, {cy:g})"})
+        except Exception:
+            pass
+    else:
+        # Fast non-blocking numerical sampling for transcendental / high-degree functions
+        num_roots, num_extrema = _sample_roots_and_extrema(expr, x)
+        for rx in num_roots:
+            points.append({"x": rx, "y": 0.0, "kind": "root", "labelTh": f"จุดตัดแกน X ({rx:g}, 0)"})
+        for cx, cy, kind_th in num_extrema:
             points.append({"x": cx, "y": cy, "kind": "extremum", "labelTh": f"{kind_th} ({cx:g}, {cy:g})"})
-    except Exception:
-        pass
 
     return {"curves": curves, "points": points}
 
@@ -1171,7 +1582,69 @@ def solve_arithmetic_or_trig(expr: Any, input_latex: str, used_trig_log: bool, a
     }
 
 
+def _collect_denominators(expr: Any) -> List[Any]:
+    denoms: List[Any] = []
+    for node in sp.preorder_traversal(expr):
+        if isinstance(node, Pow) and node.exp.is_Number and node.exp.is_real and node.exp < 0:
+            denoms.append(node.base)
+    return denoms
+
+
+def _is_extraneous_root(candidate: Any, var: Symbol, orig_denoms: List[Any], lhs: Any, rhs: Any) -> bool:
+    for d in orig_denoms:
+        if d.has(var):
+            try:
+                if simplify(d.subs(var, candidate)) == 0:
+                    return True
+            except Exception:
+                pass
+    try:
+        check_val = (lhs - rhs).subs(var, candidate)
+        if check_val.has(S.ComplexInfinity, S.NaN, oo, -oo):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _extraneous_no_solution_result(input_latex: str, diff_expr: Any) -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "engine": "sympy",
+        "inputLatex": input_latex,
+        "domain": "algebra",
+        "domainLabelTh": DOMAIN_LABELS_TH["algebra"],
+        "finalAnswerLatex": "\\text{ไม่มีคำตอบ (คำตอบทำให้ตัวส่วนเป็น 0)}",
+        "finalAnswerPlain": "No solution",
+        "alternativeForms": [],
+        "methods": [
+            {
+                "id": "extraneous-check",
+                "nameTh": "ตรวจสอบเงื่อนไขตัวส่วน (คำตอบแปลกปลอม)",
+                "descriptionTh": "ตัดคำตอบที่ทำให้ตัวส่วนของสมการตั้งต้นเท่ากับศูนย์",
+                "steps": [
+                    make_step(
+                        "ext-1",
+                        "ลดรูปสมการและหาค่าที่เป็นไปได้",
+                        "จัดรูปสมการเพื่อหาค่าตัวแปรตั้งต้น",
+                        "เมื่อจัดรูปสมการเศษส่วน ต้องตรวจสอบเสมอว่าคำตอบที่ได้ไม่ทำให้ตัวส่วนเป็นศูนย์",
+                        f"{sp_latex(diff_expr)} = 0",
+                    ),
+                    make_step(
+                        "ext-2",
+                        "ตัดคำตอบแปลกปลอมออก",
+                        "ค่าที่ได้ทำให้ตัวส่วนในสมการตั้งต้นเท่ากับ 0 จึงไม่นิยาม",
+                        "ค่าที่ทำให้ตัวส่วนเป็น 0 ไม่สามารถเป็นคำตอบของสมการได้ (Extraneous Root)",
+                        "\\emptyset",
+                    ),
+                ],
+            }
+        ],
+    }
+
+
 def solve_algebra_equation(lhs: Any, rhs: Any, input_latex: str) -> Dict[str, Any]:
+    orig_denoms = _collect_denominators(lhs) + _collect_denominators(rhs)
     diff_expr = simplify(expand(lhs - rhs))
     free_vars = sorted(list(diff_expr.free_symbols), key=lambda s: s.name)
 
@@ -1220,6 +1693,8 @@ def solve_algebra_equation(lhs: Any, rhs: Any, input_latex: str) -> Dict[str, An
             a, b = poly.all_coeffs()
             # a*x + b = 0 -> x = -b/a
             sol = simplify(-b / a)
+            if orig_denoms and _is_extraneous_root(sol, x, orig_denoms, lhs, rhs):
+                return _extraneous_no_solution_result(input_latex, diff_expr)
             sol_latex = sp_latex(sol)
             dec = fmt_decimal(sol)
             steps = [
@@ -1241,7 +1716,7 @@ def solve_algebra_equation(lhs: Any, rhs: Any, input_latex: str) -> Dict[str, An
                 make_step(
                     "lin-3",
                     "หารด้วยสัมประสิทธิ์หน้าตัวแปร",
-                    f"หารทั้งสองข้างด้วย {sp_latex(a)} จะได้คำตอบ",
+                    "หารทั้งสองข้างด้วยสัมประสิทธิ์หน้าตัวแปรเพื่อให้ได้คำตอบ",
                     "อาศัยสมบัติการหารด้วยจำนวนที่ไม่เป็นศูนย์ทั้งสองข้างเพื่อให้เหลือตัวแปรเพียงตัวเดียว",
                     f"{sp_latex(x)} = {sol_latex}",
                     r"x = -\frac{b}{a}",
@@ -1282,13 +1757,22 @@ def solve_algebra_equation(lhs: Any, rhs: Any, input_latex: str) -> Dict[str, An
             r1 = simplify((-b - sqrt(disc)) / (2 * a))
             r2 = simplify((-b + sqrt(disc)) / (2 * a))
             roots_unique = [r1] if simplify(r1 - r2) == 0 else [r1, r2]
+            if orig_denoms:
+                roots_unique = [r for r in roots_unique if not _is_extraneous_root(r, x, orig_denoms, lhs, rhs)]
+                if not roots_unique:
+                    return _extraneous_no_solution_result(input_latex, diff_expr)
             ans_latex = ",\\; ".join(f"{sp_latex(x)} = {sp_latex(r)}" for r in roots_unique)
             ans_plain = ", ".join(f"{x} = {r}" for r in roots_unique)
 
             methods: List[Dict[str, Any]] = []
 
-            # Method 1: Factoring (when roots are rational)
-            if disc >= 0 and sqrt(disc).is_Rational:
+            # Method 1: Factoring (when discriminant is real non-negative and has rational square root)
+            can_factor = False
+            try:
+                can_factor = bool(disc.is_real is True and disc >= 0 and sqrt(disc).is_Rational)
+            except TypeError:
+                can_factor = False
+            if can_factor:
                 factored = factor(a * x**2 + b * x + c)
                 f_steps = [
                     make_step(
@@ -1325,11 +1809,13 @@ def solve_algebra_equation(lhs: Any, rhs: Any, input_latex: str) -> Dict[str, An
                 )
 
             # Method 2: Quadratic Formula (always available)
+            b_latex = sp_latex(b)
+            neg_b_latex = f"-({b_latex})" if (b.is_negative is True or b_latex.startswith("-") or "+" in b_latex or " - " in b_latex) else f"-{b_latex}"
             q_steps = [
                 make_step(
                     "qf-1",
                     "ระบุสัมประสิทธิ์ a, b, c",
-                    f"จัดรูป ax² + bx + c = 0 ได้ a = {sp_latex(a)}, b = {sp_latex(b)}, c = {sp_latex(c)}",
+                    "จัดรูป ax² + bx + c = 0 แล้วอ่านค่าสัมประสิทธิ์ a, b และ c",
                     "เทียบพจน์กับรูปมาตรฐาน ax² + bx + c = 0 เพื่ออ่านค่าสัมประสิทธิ์",
                     f"{sp_latex(a * x**2 + b * x + c)} = 0",
                     r"x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}",
@@ -1337,9 +1823,9 @@ def solve_algebra_equation(lhs: Any, rhs: Any, input_latex: str) -> Dict[str, An
                 make_step(
                     "qf-2",
                     "คำนวณดิสคริมิแนนต์ (Δ)",
-                    f"หาค่า Δ = b² - 4ac ได้ Δ = {sp_latex(disc)}",
+                    "หาค่าดิสคริมิแนนต์ Δ = b² − 4ac เพื่อวิเคราะห์ชนิดของคำตอบ",
                     "ค่า Δ > 0 มีคำตอบจริง 2 ค่า, Δ = 0 มีคำตอบจริง 1 ค่า, Δ < 0 มีคำตอบเป็นจำนวนเชิงซ้อน",
-                    f"\\Delta = ({sp_latex(b)})^2 - 4({sp_latex(a)})({sp_latex(c)}) = {sp_latex(disc)}",
+                    f"\\Delta = ({b_latex})^2 - 4({sp_latex(a)})({sp_latex(c)}) = {sp_latex(disc)}",
                     r"\Delta = b^2 - 4ac",
                 ),
                 make_step(
@@ -1347,7 +1833,7 @@ def solve_algebra_equation(lhs: Any, rhs: Any, input_latex: str) -> Dict[str, An
                     "แทนค่าลงในสูตรสมการกำลังสอง",
                     "แทน a, b และ Δ ลงในสูตรแล้วลดรูปผลลัพธ์",
                     "คำนวณทั้งกรณีเครื่องหมาย + และ - จากสูตรกำลังสอง",
-                    f"{sp_latex(x)} = \\frac{{-{sp_latex(b)} \\pm \\sqrt{{{sp_latex(disc)}}}}}{{2({sp_latex(a)})}} \\implies {ans_latex}",
+                    f"{sp_latex(x)} = \\frac{{{neg_b_latex} \\pm \\sqrt{{{sp_latex(disc)}}}}}{{2({sp_latex(a)})}} \\implies {ans_latex}",
                     r"x = \frac{-b \pm \sqrt{\Delta}}{2a}",
                 ),
             ]
@@ -1367,7 +1853,7 @@ def solve_algebra_equation(lhs: Any, rhs: Any, input_latex: str) -> Dict[str, An
                 make_step(
                     "cs-1",
                     "หารตลอดด้วยสัมประสิทธิ์หน้า x²",
-                    f"หารทั้งสมการด้วย {sp_latex(a)} เพื่อให้สัมประสิทธิ์หน้า x² เป็น 1",
+                    "หารทั้งสมการด้วยสัมประสิทธิ์หน้า x² เพื่อให้สัมประสิทธิ์เป็น 1",
                     "ทำให้สัมประสิทธิ์หน้าพจน์กำลังสองเป็น 1 ก่อนสร้างกำลังสองสมบูรณ์",
                     f"{sp_latex(x**2 + (b / a) * x + c / a)} = 0",
                 ),
@@ -1417,6 +1903,11 @@ def solve_algebra_equation(lhs: Any, rhs: Any, input_latex: str) -> Dict[str, An
     # General equation solve
     target_var = x
     sols = solve(Eq(lhs, rhs), target_var)
+    if orig_denoms and sols:
+        sols = [s for s in sols if not _is_extraneous_root(s, target_var, orig_denoms, lhs, rhs)]
+        if not sols:
+            return _extraneous_no_solution_result(input_latex, diff_expr)
+
     if not sols:
         return {
             "ok": True,
@@ -1472,11 +1963,15 @@ def solve_algebra_equation(lhs: Any, rhs: Any, input_latex: str) -> Dict[str, An
         ),
     ]
     graph = build_graph_for_univariate(diff_expr, label=f"y = {sp_latex(diff_expr)}") if len(free_vars) == 1 else None
-    sys_alts: List[Dict[str, str]] = []
-    if set(vars_sorted) == {x_sym, y_sym}:
-        sx = sp_latex(sol.get(x_sym, x_sym))
-        sy = sp_latex(sol.get(y_sym, y_sym))
-        sys_alts.append({"labelTh": "คู่อันดับ", "latex": f"(x, y) = ({sx}, {sy})"})
+    gen_alts: List[Dict[str, str]] = []
+    dec_str: Optional[str] = None
+    if len(free_vars) == 1:
+        dec_list = [fmt_decimal(s) for s in sols]
+        if all(dec_list):
+            dec_joined = ", ".join(d for d in dec_list if d)
+            if dec_joined and dec_joined != ", ".join(sp_latex(s) for s in sols):
+                dec_str = dec_joined
+                gen_alts.append({"labelTh": "ค่าประมาณทศนิยม", "latex": dec_joined})
 
     return {
         "ok": True,
@@ -1486,7 +1981,8 @@ def solve_algebra_equation(lhs: Any, rhs: Any, input_latex: str) -> Dict[str, An
         "domainLabelTh": DOMAIN_LABELS_TH["algebra"],
         "finalAnswerLatex": ans_latex,
         "finalAnswerPlain": ans_plain,
-        "alternativeForms": sys_alts,
+        "decimalApprox": dec_str,
+        "alternativeForms": gen_alts,
         "methods": [
             {
                 "id": "general-solve",
@@ -1503,11 +1999,21 @@ def solve_algebra_expression(expr: Any, input_latex: str) -> Dict[str, Any]:
     simp = simplify(expr)
     expd = expand(expr)
     fact = factor(expr)
+
+    final_expr = fact if sp_latex(fact) != sp_latex(expr) else simp
+    final_latex = sp_latex(final_expr)
+
+    seen_latex = {final_latex}
     alts: List[Dict[str, str]] = []
-    if sp_latex(fact) != sp_latex(simp):
-        alts.append({"labelTh": "แยกตัวประกอบ", "latex": sp_latex(fact)})
-    if sp_latex(expd) != sp_latex(simp):
-        alts.append({"labelTh": "กระจายพจน์", "latex": sp_latex(expd)})
+    for label_th, candidate in [
+        ("แยกตัวประกอบ", fact),
+        ("รูปอย่างง่าย", simp),
+        ("กระจายพจน์", expd),
+    ]:
+        cand_latex = sp_latex(candidate)
+        if cand_latex not in seen_latex:
+            seen_latex.add(cand_latex)
+            alts.append({"labelTh": label_th, "latex": cand_latex})
 
     steps = [
         make_step(
@@ -1532,8 +2038,8 @@ def solve_algebra_expression(expr: Any, input_latex: str) -> Dict[str, Any]:
         "inputLatex": input_latex,
         "domain": "algebra",
         "domainLabelTh": DOMAIN_LABELS_TH["algebra"],
-        "finalAnswerLatex": sp_latex(fact) if sp_latex(fact) != sp_latex(expr) else sp_latex(simp),
-        "finalAnswerPlain": str(fact if sp_latex(fact) != sp_latex(expr) else simp),
+        "finalAnswerLatex": final_latex,
+        "finalAnswerPlain": str(final_expr),
         "alternativeForms": alts,
         "methods": [
             {
@@ -1551,11 +2057,18 @@ def solve_system_of_equations(eq_strings: List[str], input_latex: str, angle_mod
     eqs: List[Eq] = []
     all_vars = set()
     for part in eq_strings:
-        if "=" not in part:
-            raise ValueError("ระบบสมการต้องมีเครื่องหมาย '=' ในทุกสมการ")
-        l_str, r_str = part.split("=", 1)
-        lhs = LatexParser(tokenize_latex(l_str), angle_mode).parse_expression()
-        rhs = LatexParser(tokenize_latex(r_str), angle_mode).parse_expression()
+        part_tokens = tokenize_latex(part)
+        segs, ops = _split_relations(part_tokens)
+        if len(ops) != 1 or ops[0] != "=":
+            raise ValueError("ระบบสมการต้องมีเครื่องหมาย '=' เพียงหนึ่งตัวในแต่ละสมการ")
+        if not segs[0] or not segs[1]:
+            raise ValueError("สมการในระบบสมการไม่สมบูรณ์")
+        p_l = LatexParser(segs[0], angle_mode)
+        p_r = LatexParser(segs[1], angle_mode)
+        lhs = p_l.parse_expression()
+        rhs = p_r.parse_expression()
+        if p_l.pos < len(segs[0]) or p_r.pos < len(segs[1]):
+            raise ValueError("มีสัญลักษณ์ส่วนเกินในระบบสมการ")
         eq = Eq(lhs, rhs)
         eqs.append(eq)
         all_vars.update(eq.free_symbols)
@@ -1593,9 +2106,19 @@ def solve_system_of_equations(eq_strings: List[str], input_latex: str, angle_mod
             ],
         }
 
-    sol = sols[0]
-    ans_latex = ",\\; ".join(f"{sp_latex(v)} = {sp_latex(sol.get(v, v))}" for v in vars_sorted)
-    ans_plain = ", ".join(f"{v} = {sol.get(v, v)}" for v in vars_sorted)
+    if len(sols) == 1:
+        sol = sols[0]
+        ans_latex = ",\\; ".join(f"{sp_latex(v)} = {sp_latex(sol.get(v, v))}" for v in vars_sorted)
+        ans_plain = ", ".join(f"{v} = {sol.get(v, v)}" for v in vars_sorted)
+    else:
+        ans_latex = "\\; \\text{หรือ} \\; ".join(
+            "\\left(" + ",\\; ".join(f"{sp_latex(v)} = {sp_latex(s.get(v, v))}" for v in vars_sorted) + "\\right)"
+            for s in sols
+        )
+        ans_plain = "; ".join(
+            "(" + ", ".join(f"{v} = {s.get(v, v)}" for v in vars_sorted) + ")"
+            for s in sols
+        )
 
     steps = [
         make_step(
@@ -1629,13 +2152,13 @@ def solve_system_of_equations(eq_strings: List[str], input_latex: str, angle_mod
         make_step(
             "sys-final",
             "แก้หาค่าตัวแปรทั้งหมดและแทนค่ากลับ",
-            "หาค่าตัวแปรแรกแล้วแทนกลับเพื่อได้คำตอบครบทุกตัวแปร",
+            f"หาค่าตัวแปรทั้งหมดที่สอดคล้องกับระบบสมการ (พบ {len(sols)} ชุดคำตอบ)" if len(sols) > 1 else "หาค่าตัวแปรแรกแล้วแทนกลับเพื่อได้คำตอบครบทุกตัวแปร",
             "นำค่าที่ได้ตรวจคำตอบในทุกสมการตั้งต้นเพื่อความถูกต้อง",
             ans_latex,
         )
     )
 
-    # Graph 2-variable linear systems
+    # Graph 2-variable systems
     graph_data = None
     x_sym = Symbol("x", real=True)
     y_sym = Symbol("y", real=True)
@@ -1644,13 +2167,13 @@ def solve_system_of_equations(eq_strings: List[str], input_latex: str, angle_mod
         colors = ["#6366f1", "#10b981"]
         for idx, eq in enumerate(eqs):
             try:
-                y_expr = solve(eq, y_sym)
-                if y_expr:
-                    js_str = sympy_to_js(y_expr[0])
+                y_exprs = solve(eq, y_sym)
+                for b_idx, y_e in enumerate(y_exprs[:2]):
+                    js_str = sympy_to_js(y_e)
                     if js_str:
                         curves.append({
-                            "id": f"sys-{idx}",
-                            "label": f"สมการ {idx + 1}",
+                            "id": f"sys-{idx}-{b_idx}",
+                            "label": f"สมการ {idx + 1}" if b_idx == 0 else f"สมการ {idx + 1} (สาขา {b_idx + 1})",
                             "exprJs": js_str,
                             "color": colors[idx % 2],
                             "dashed": False,
@@ -1658,18 +2181,21 @@ def solve_system_of_equations(eq_strings: List[str], input_latex: str, angle_mod
             except Exception:
                 pass
         pts = []
-        ix = _safe_float(sol.get(x_sym))
-        iy = _safe_float(sol.get(y_sym))
-        if ix is not None and iy is not None:
-            pts.append({"x": ix, "y": iy, "kind": "intersection", "labelTh": f"จุดตัด ({ix:g}, {iy:g})"})
+        for s in sols:
+            ix = _safe_float(s.get(x_sym))
+            iy = _safe_float(s.get(y_sym))
+            if ix is not None and iy is not None:
+                pts.append({"x": ix, "y": iy, "kind": "intersection", "labelTh": f"จุดตัด ({ix:g}, {iy:g})"})
         if curves:
             graph_data = {"curves": curves, "points": pts}
 
     sys_alts: List[Dict[str, str]] = []
     if set(vars_sorted) == {x_sym, y_sym}:
-        sx = sp_latex(sol.get(x_sym, x_sym))
-        sy = sp_latex(sol.get(y_sym, y_sym))
-        sys_alts.append({"labelTh": "คู่อันดับ", "latex": f"(x, y) = ({sx}, {sy})"})
+        pairs = [
+            f"({sp_latex(s.get(x_sym, x_sym))}, {sp_latex(s.get(y_sym, y_sym))})"
+            for s in sols
+        ]
+        sys_alts.append({"labelTh": "คู่อันดับ", "latex": f"(x, y) = {',\\; '.join(pairs)}"})
 
     return {
         "ok": True,
@@ -1692,8 +2218,36 @@ def solve_system_of_equations(eq_strings: List[str], input_latex: str, angle_mod
     }
 
 
-def solve_calculus(expr: Any, input_latex: str) -> Dict[str, Any]:
+def _has_trig_func(expr: Any) -> bool:
+    return expr.has(sin, cos, tan, csc, sec, cot, asin, acos, atan, acsc, asec, acot)
+
+
+def _deg_calculus_note(expr: Any, angle_mode: str) -> str:
+    if angle_mode == "DEG" and _has_trig_func(expr):
+        return " (หมายเหตุ: โหมดมุม DEG จะแปลง x° เป็น πx/180 เรเดียน หากต้องการผลลัพธ์แคลคูลัสมาตรฐานในหน่วยเรเดียน ให้สลับเป็นโหมด RAD)"
+    return ""
+
+
+def _eval_antideriv_bound(antideriv: Any, var: Symbol, bound: Any, direction: str) -> Optional[Any]:
+    try:
+        if bound in (oo, -oo):
+            val = simplify(sp_limit(antideriv, var, bound))
+        else:
+            direct = antideriv.subs(var, bound)
+            if direct.has(S.NaN, S.ComplexInfinity, oo, -oo):
+                val = simplify(sp_limit(antideriv, var, bound, dir=direction))
+            else:
+                val = simplify(direct)
+        if val.has(S.NaN):
+            return None
+        return val
+    except Exception:
+        return None
+
+
+def solve_calculus(expr: Any, input_latex: str, angle_mode: str = "RAD") -> Dict[str, Any]:
     steps: List[Dict[str, Any]] = []
+    deg_note = _deg_calculus_note(expr, angle_mode)
 
     if isinstance(expr, sp.Derivative):
         target = expr.args[0]
@@ -1703,7 +2257,7 @@ def solve_calculus(expr: Any, input_latex: str) -> Dict[str, Any]:
             make_step(
                 "diff-1",
                 "ระบุฟังก์ชันและตัวแปรที่ต้องการหาอนุพันธ์",
-                f"หาอนุพันธ์อันดับที่ {order} เทียบกับตัวแปร {var.name}",
+                f"หาอนุพันธ์อันดับที่ {order} เทียบกับตัวแปร {var.name}{deg_note}",
                 "ใช้นิยามและกฎการหาอนุพันธ์: กฎผลบวก, กฎค่าคงตัว, กฎเลขชี้กำลัง (Power Rule), กฎลูกโซ่/ผลคูณ/ผลหาร",
                 f"\\frac{{d{'' if order == 1 else f'^{order}'}}}{{d{var.name}{'' if order == 1 else f'^{order}'}}}\\left({sp_latex(target)}\\right)",
                 r"\frac{d}{dx}(x^n) = n x^{n-1}",
@@ -1763,7 +2317,7 @@ def solve_calculus(expr: Any, input_latex: str) -> Dict[str, Any]:
                 make_step(
                     "int-1",
                     "หาปฏิยานุพันธ์ (Antiderivative)",
-                    f"อินทิเกรตพจน์เทียบกับ {var.name}",
+                    f"อินทิเกรตฟังก์ชันเทียบกับตัวแปร {var.name}{deg_note}",
                     "ใช้กฎกำลัง ∫ xⁿ dx = xⁿ⁺¹/(n+1) (เมื่อ n ≠ -1), กฎเชิงเส้น, และสูตรอินทิกรัลมาตรฐาน",
                     f"\\int {sp_latex(integrand)}\\,d{var.name}",
                     r"\int x^n \,dx = \frac{x^{n+1}}{n+1} + C",
@@ -1800,35 +2354,54 @@ def solve_calculus(expr: Any, input_latex: str) -> Dict[str, Any]:
             }
         else:
             var, a, b = limits
-            antideriv = simplify(integrate(integrand, var))
             val = simplify(integrate(integrand, (var, a, b)))
-            fb = simplify(antideriv.subs(var, b))
-            fa = simplify(antideriv.subs(var, a))
+            if isinstance(val, Integral):
+                raise ValueError("ไม่สามารถหาค่าปริพันธ์จำกัดเขตในรูปปิดได้")
+            antideriv = simplify(integrate(integrand, var))
             dec = fmt_decimal(val)
-            steps.append(
-                make_step(
-                    "dint-1",
-                    "หาปฏิยานุพันธ์ F(x)",
-                    f"หาปฏิยานุพันธ์ของ {sp_latex(integrand)} เทียบกับ {var.name}",
-                    "อินทิเกรตแบบไม่จำกัดเขตก่อนเพื่อให้ได้ฟังก์ชัน F(x)",
-                    f"F({var.name}) = {sp_latex(antideriv)}",
-                    r"\int_a^b f(x)\,dx = F(b) - F(a)",
+            is_divergent = val in (oo, -oo, S.ComplexInfinity) or val.has(oo, -oo, S.ComplexInfinity)
+
+            if not isinstance(antideriv, Integral):
+                steps.append(
+                    make_step(
+                        "dint-1",
+                        "หาปฏิยานุพันธ์ F(x)",
+                        f"หาปฏิยานุพันธ์ของฟังก์ชันผู้ถูกอินทิเกรตเทียบกับตัวแปร {var.name}{deg_note}",
+                        "อินทิเกรตแบบไม่จำกัดเขตก่อนเพื่อให้ได้ฟังก์ชัน F(x)",
+                        f"F({var.name}) = {sp_latex(antideriv)}",
+                        r"\int_a^b f(x)\,dx = F(b) - F(a)",
+                    )
                 )
-            )
-            steps.append(
-                make_step(
-                    "dint-2",
-                    "ประยุกต์ทฤษฎีบทหลักมูลของแคลคูลัส",
-                    f"แทนขอบเขตบน ({sp_latex(b)}) และขอบเขตล่าง ({sp_latex(a)})",
-                    "คำนวณค่า F(b) - F(a) ตามทฤษฎีบทหลักมูลของแคลคูลัส",
-                    f"F({sp_latex(b)}) - F({sp_latex(a)}) = \\left({sp_latex(fb)}\\right) - \\left({sp_latex(fa)}\\right)",
+
+            if is_divergent:
+                steps.append(
+                    make_step(
+                        "dint-2",
+                        "ตรวจสอบความลู่เข้าและจุดไม่ต่อเนื่อง",
+                        "พบจุดไม่ต่อเนื่อง (ภาวะเอกฐาน) หรือขอบเขตไม่จำกัดภายในช่วงอินทิเกรต ทำให้อินทิกรัลลู่ออก",
+                        "อินทิกรัลไม่ตรงแบบ (Improper Integral) ต้องพิจารณาด้วยลิมิตที่จุดไม่ต่อเนื่องหรือขอบเขตอนันต์",
+                        f"\\int_{{{sp_latex(a)}}}^{{{sp_latex(b)}}} {sp_latex(integrand)}\\,d{var.name} = {sp_latex(val)}",
+                    )
                 )
-            )
+            elif not isinstance(antideriv, Integral):
+                fb = _eval_antideriv_bound(antideriv, var, b, "-")
+                fa = _eval_antideriv_bound(antideriv, var, a, "+")
+                if fb is not None and fa is not None and simplify(fb - fa - val) == 0:
+                    steps.append(
+                        make_step(
+                            "dint-2",
+                            "ประยุกต์ทฤษฎีบทหลักมูลของแคลคูลัส",
+                            "แทนค่าขอบเขตบนและขอบเขตล่างลงในปฏิยานุพันธ์ (ใช้ลิมิตเมื่อขอบเขตเป็นอนันต์หรือจุดขอบ)",
+                            "คำนวณค่า F(b) - F(a) ตามทฤษฎีบทหลักมูลของแคลคูลัส",
+                            f"F({sp_latex(b)}) - F({sp_latex(a)}) = \\left({sp_latex(fb)}\\right) - \\left({sp_latex(fa)}\\right)",
+                        )
+                    )
+
             steps.append(
                 make_step(
                     "dint-3",
                     "สรุปค่าอินทิกรัลจำกัดเขต",
-                    "คำนวณผลต่างและจัดรูปอย่างง่าย",
+                    "คำนวณผลลัพธ์และจัดรูปอย่างง่าย",
                     "ค่าที่ได้แสดงพื้นที่สุทธิใต้กราฟในช่วงที่กำหนด",
                     sp_latex(val),
                 )
@@ -1860,22 +2433,23 @@ def solve_calculus(expr: Any, input_latex: str) -> Dict[str, Any]:
         dir_str = str(direction)
         res = sp_limit(body, var, pt, dir=dir_str)
         # Check indeterminate or direct substitution
-        direct_note = "ลองแทนค่าตัวแปรเข้าใกล้จุดลิมิตโดยตรง"
+        direct_note = f"ลองแทนค่าตัวแปรเข้าใกล้จุดลิมิตโดยตรง{deg_note}"
         rule_note = "หากแทนค่าแล้วได้รูปแบบไม่กำหนด (0/0 หรือ ∞/∞) ให้แยกตัวประกอบตัดทอน หรือใช้กฎโลปิตาล (L'Hôpital's Rule)"
         try:
             sub_val = body.subs(var, pt)
             if sub_val in (S.NaN, S.ComplexInfinity, oo, -oo) or sub_val.has(S.NaN):
-                direct_note = "การแทนค่าโดยตรงทำให้ได้รูปแบบไม่กำหนด (เช่น 0/0 หรือ ∞/∞) จึงต้องจัดรูปหรือใช้กฎโลปิตาล"
+                direct_note = f"การแทนค่าโดยตรงทำให้ได้รูปแบบไม่กำหนด (เช่น 0/0 หรือ ∞/∞) จึงต้องจัดรูปหรือใช้กฎโลปิตาล{deg_note}"
         except Exception:
             pass
 
+        dir_sup = f"^{{{dir_str}}}" if dir_str in ("+", "-") else ""
         steps.append(
             make_step(
                 "lim-1",
                 "ตรวจสอบลิมิตเบื้องต้น",
                 direct_note,
                 rule_note,
-                f"\\lim_{{{var.name} \\to {sp_latex(pt)}}} {sp_latex(body)}",
+                f"\\lim_{{{var.name} \\to {sp_latex(pt)}{dir_sup}}} {sp_latex(body)}",
                 r"\lim_{x \to a} \frac{f(x)}{g(x)} = \lim_{x \to a} \frac{f'(x)}{g'(x)}",
             )
         )
@@ -1918,7 +2492,7 @@ def solve_calculus(expr: Any, input_latex: str) -> Dict[str, Any]:
             make_step(
                 "sum-1",
                 "ระบุพจน์ทั่วไปและช่วงผลรวม",
-                f"หาผลรวมของ {sp_latex(body)} เมื่อ {var.name} ตั้งแต่ {sp_latex(a)} ถึง {sp_latex(b)}",
+                f"หาผลรวมของอนุกรมเมื่อตัวแปรดัชนี {var.name} เปลี่ยนจากขอบเขตล่างถึงขอบเขตบน",
                 "ใช้สูตรอนุกรมมาตรฐาน (เช่น ∑k, ∑k²) หรืออนุกรมเรขาคณิตในการหาผลรวมรูปปิด",
                 sp_latex(expr),
             )
@@ -1932,6 +2506,7 @@ def solve_calculus(expr: Any, input_latex: str) -> Dict[str, Any]:
                 sp_latex(res),
             )
         )
+        dec = fmt_decimal(res)
         return {
             "ok": True,
             "engine": "sympy",
@@ -1940,12 +2515,55 @@ def solve_calculus(expr: Any, input_latex: str) -> Dict[str, Any]:
             "domainLabelTh": DOMAIN_LABELS_TH["calculus"],
             "finalAnswerLatex": sp_latex(res),
             "finalAnswerPlain": str(res),
-            "alternativeForms": [],
+            "decimalApprox": dec if dec and dec != sp_latex(res) else None,
+            "alternativeForms": [{"labelTh": "ทศนิยม", "latex": dec}] if dec and dec != sp_latex(res) else [],
             "methods": [
                 {
                     "id": "calculus-sum",
                     "nameTh": "วิธีหาผลรวมอนุกรม",
                     "descriptionTh": "ประยุกต์สูตรผลรวมอนุกรม",
+                    "steps": steps,
+                }
+            ],
+        }
+
+    if isinstance(expr, Product):
+        body, (var, a, b) = expr.args
+        res = simplify(sp_product(body, (var, a, b)))
+        steps.append(
+            make_step(
+                "prod-1",
+                "ระบุพจน์ทั่วไปและช่วงผลคูณ",
+                f"หาผลคูณต่อเนื่องเมื่อตัวแปรดัชนี {var.name} เปลี่ยนจากขอบเขตล่างถึงขอบเขตบน",
+                "นำพจน์ที่ได้จากการแทนค่าดัชนีทุกค่าในช่วงที่กำหนดมาคูณกัน",
+                sp_latex(expr),
+            )
+        )
+        steps.append(
+            make_step(
+                "prod-2",
+                "สรุปผลคูณ",
+                "ลดรูปผลลัพธ์ของผลคูณต่อเนื่อง",
+                "คำนวณผลคูณทั้งหมดและจัดรูปอย่างง่าย",
+                sp_latex(res),
+            )
+        )
+        dec = fmt_decimal(res)
+        return {
+            "ok": True,
+            "engine": "sympy",
+            "inputLatex": input_latex,
+            "domain": "calculus",
+            "domainLabelTh": DOMAIN_LABELS_TH["calculus"],
+            "finalAnswerLatex": sp_latex(res),
+            "finalAnswerPlain": str(res),
+            "decimalApprox": dec if dec and dec != sp_latex(res) else None,
+            "alternativeForms": [{"labelTh": "ทศนิยม", "latex": dec}] if dec and dec != sp_latex(res) else [],
+            "methods": [
+                {
+                    "id": "calculus-prod",
+                    "nameTh": "วิธีหาผลคูณต่อเนื่อง",
+                    "descriptionTh": "ประเมินผลคูณของพจน์ตามช่วงดัชนี",
                     "steps": steps,
                 }
             ],
@@ -1971,7 +2589,7 @@ def solve_calculus(expr: Any, input_latex: str) -> Dict[str, Any]:
                     make_step(
                         "calc-1",
                         "ประเมินนิพจน์แคลคูลัส",
-                        "ดำเนินการหาอนุพันธ์/อินทิกรัล/ลิมิตทีละส่วนแล้วรวมผล",
+                        f"ดำเนินการหาอนุพันธ์/อินทิกรัล/ลิมิตทีละส่วนแล้วรวมผล{deg_note}",
                         "คำนวณตัวดำเนินการแคลคูลัสในแต่ละพจน์แล้วจัดรูปอย่างง่าย",
                         sp_latex(evaluated),
                     )
@@ -1984,10 +2602,49 @@ def solve_calculus(expr: Any, input_latex: str) -> Dict[str, Any]:
 def solve_matrix_expression(tokens: List[Token], input_latex: str, angle_mode: str) -> Dict[str, Any]:
     parser = LatexParser(tokens, angle_mode)
     val = parser.parse_expression()
+    if parser.pos < len(tokens):
+        raise ValueError("มีสัญลักษณ์ส่วนเกินที่ไม่สามารถแปลความได้")
 
     if isinstance(val, Matrix):
         res = simplify(val)
         ans_latex = sp_latex(res)
+        if parser.used_cross_product:
+            steps = [
+                make_step(
+                    "vc-1",
+                    "ตั้งนิพจน์ผลคูณเชิงเวกเตอร์ 3 มิติ",
+                    "คำนวณผลคูณไขว้ (Cross Product) ก่อนการบวกลบตามลำดับการดำเนินการ",
+                    "u × v = (u₂v₃ - u₃v₂)i - (u₁v₃ - u₃v₁)j + (u₁v₂ - u₂v₁)k",
+                    input_latex,
+                    r"\mathbf{u} \times \mathbf{v} = \begin{vmatrix} \mathbf{i} & \mathbf{j} & \mathbf{k} \\ u_1 & u_2 & u_3 \\ v_1 & v_2 & v_3 \end{vmatrix}",
+                ),
+                make_step(
+                    "vc-2",
+                    "คำนวณองค์ประกอบแต่ละแกน",
+                    "หาค่าองค์ประกอบแกน x, y, z ของเวกเตอร์ผลลัพธ์",
+                    "เวกเตอร์ผลคูณไขว้จะตั้งฉากกับทั้งเวกเตอร์ u และ v",
+                    ans_latex,
+                ),
+            ]
+            return {
+                "ok": True,
+                "engine": "sympy",
+                "inputLatex": input_latex,
+                "domain": "matrix_vector",
+                "domainLabelTh": DOMAIN_LABELS_TH["matrix_vector"],
+                "finalAnswerLatex": ans_latex,
+                "finalAnswerPlain": str(res.tolist()),
+                "alternativeForms": [],
+                "methods": [
+                    {
+                        "id": "vector-cross",
+                        "nameTh": "วิธีหาผลคูณเชิงเวกเตอร์ (Cross Product)",
+                        "descriptionTh": "คำนวณดีเทอร์มิแนนต์กับเวกเตอร์หนึ่งหน่วย i, j, k",
+                        "steps": steps,
+                    }
+                ],
+            }
+
         steps = [
             make_step(
                 "mat-1",
@@ -2073,29 +2730,112 @@ def solve_matrix_expression(tokens: List[Token], input_latex: str, angle_mode: s
     }
 
 
-def solve_inequality(lhs: Any, rhs: Any, op: str, input_latex: str) -> Dict[str, Any]:
-    free_vars = sorted(list((lhs - rhs).free_symbols), key=lambda s: s.name)
-    if len(free_vars) != 1:
+def _make_relation_expr(lhs: Any, op: str, rhs: Any) -> Any:
+    if op == "<":
+        return Lt(lhs, rhs)
+    if op == ">":
+        return Gt(lhs, rhs)
+    if op == "<=":
+        return Le(lhs, rhs)
+    if op == ">=":
+        return Ge(lhs, rhs)
+    if op == "!=":
+        return Ne(lhs, rhs)
+    raise ValueError(f"ไม่รองรับเครื่องหมายอสมการ '{op}'")
+
+
+def solve_compound_inequality(exprs: List[Any], ops: List[str], input_latex: str) -> Dict[str, Any]:
+    all_vars = set()
+    for e in exprs:
+        all_vars.update(e.free_symbols)
+    free_vars = sorted(list(all_vars), key=lambda s: s.name)
+    if len(free_vars) > 1:
         raise ValueError("ขณะนี้รองรับอสมการ 1 ตัวแปร")
+
+    rels = [_make_relation_expr(exprs[i], ops[i], exprs[i + 1]) for i in range(len(ops))]
+
+    # Constant inequality (no variables at all, e.g. 2 < 3 or 1 < 5 < 3)
+    if len(free_vars) == 0:
+        bool_vals = [simplify(r) for r in rels]
+        if all(v is S.true or v is True for v in bool_vals):
+            ans_latex = "\\text{เป็นจริง}"
+            ans_plain = "True"
+        elif any(v is S.false or v is False for v in bool_vals):
+            ans_latex = "\\text{เป็นเท็จ}"
+            ans_plain = "False"
+        else:
+            raise ValueError("ไม่สามารถประเมินค่าความจริงของอสมการคงตัวนี้ได้")
+        return {
+            "ok": True,
+            "engine": "sympy",
+            "inputLatex": input_latex,
+            "domain": "algebra",
+            "domainLabelTh": DOMAIN_LABELS_TH["algebra"],
+            "finalAnswerLatex": ans_latex,
+            "finalAnswerPlain": ans_plain,
+            "alternativeForms": [],
+            "methods": [
+                {
+                    "id": "inequality-const",
+                    "nameTh": "ตรวจสอบอสมการคงตัว",
+                    "descriptionTh": "เปรียบเทียบค่าตัวเลขทั้งสองฝั่งของอสมการ",
+                    "steps": [
+                        make_step(
+                            "ineq-c1",
+                            "เปรียบเทียบค่าทั้งสองฝั่ง",
+                            "ตรวจสอบว่าอสมการเป็นจริงหรือเป็นเท็จ",
+                            "อสมการที่ไม่มีตัวแปรจะมีค่าความจริงเป็นจริงหรือเป็นเท็จเสมอ",
+                            ans_latex,
+                        )
+                    ],
+                }
+            ],
+        }
+
     x = free_vars[0]
-    rel_map = {"<": Lt if False else lhs < rhs, ">": lhs > rhs, "<=": lhs <= rhs, ">=": lhs >= rhs, "!=": Ne(lhs, rhs)}
-    rel = rel_map[op]
-    sol_set = solveset(rel, x, domain=S.Reals)
+    sol_sets = []
+    for r in rels:
+        simp_r = simplify(r)
+        if simp_r is S.true or simp_r is True:
+            sol_sets.append(S.Reals)
+        elif simp_r is S.false or simp_r is False:
+            sol_sets.append(S.EmptySet)
+        else:
+            sol_sets.append(solveset(r, x, domain=S.Reals))
+
+    sol_set = sol_sets[0]
+    for s in sol_sets[1:]:
+        sol_set = Intersection(sol_set, s)
+
     ans_latex = sp_latex(sol_set)
+    if sol_set is S.Reals:
+        final_latex = f"{sp_latex(x)} \\in \\mathbb{{R}}"
+        summary_th = "อสมการเป็นจริงสำหรับทุกจำนวนจริง"
+    elif sol_set is S.EmptySet:
+        final_latex = "\\emptyset"
+        summary_th = "ไม่มีจำนวนจริงที่ทำให้อสมการเป็นจริง"
+    else:
+        final_latex = f"{sp_latex(x)} \\in {ans_latex}"
+        summary_th = (
+            "หาช่วงคำตอบของแต่ละอสมการย่อยแล้วนำมาอินเตอร์เซกชันกัน"
+            if len(rels) > 1
+            else "หาจุดที่ทำให้อสมการเท่ากับ 0 แล้วตรวจสอบเครื่องหมายในแต่ละช่วง"
+        )
+
     steps = [
         make_step(
             "ineq-1",
-            "จัดรูปอสมการ",
-            "ย้ายพจน์ทั้งหมดมาเปรียบเทียบกับ 0",
+            "จัดรูปอสมการ" if len(rels) == 1 else "แยกอสมการเชิงประกอบออกเป็นอสมการย่อย",
+            "ย้ายพจน์ทั้งหมดมาเปรียบเทียบกับ 0" if len(rels) == 1 else f"แยกเป็น {len(rels)} อสมการที่ต้องเป็นจริงพร้อมกัน",
             "เมื่อคูณหรือหารอสมการด้วยจำนวนลบ ต้องกลับทิศทางเครื่องหมายอสมการเสมอ",
             input_latex,
         ),
         make_step(
             "ineq-2",
             "หาค่าวิกฤตและช่วงคำตอบ",
-            "หาจุดที่ทำให้อสมการเท่ากับ 0 แล้วตรวจสอบเครื่องหมายในแต่ละช่วง",
+            summary_th,
             "เขียนคำตอบในรูปเซตช่วง (Interval Notation)",
-            f"{sp_latex(x)} \\in {ans_latex}",
+            final_latex,
         ),
     ]
     return {
@@ -2104,7 +2844,7 @@ def solve_inequality(lhs: Any, rhs: Any, op: str, input_latex: str) -> Dict[str,
         "inputLatex": input_latex,
         "domain": "algebra",
         "domainLabelTh": DOMAIN_LABELS_TH["algebra"],
-        "finalAnswerLatex": f"{sp_latex(x)} \\in {ans_latex}",
+        "finalAnswerLatex": final_latex,
         "finalAnswerPlain": str(sol_set),
         "alternativeForms": [],
         "methods": [
@@ -2116,6 +2856,10 @@ def solve_inequality(lhs: Any, rhs: Any, op: str, input_latex: str) -> Dict[str,
             }
         ],
     }
+
+
+def solve_inequality(lhs: Any, rhs: Any, op: str, input_latex: str) -> Dict[str, Any]:
+    return solve_compound_inequality([lhs, rhs], [op], input_latex)
 
 
 def _extract_cases_parts(norm: str) -> Optional[List[str]]:
@@ -2135,15 +2879,43 @@ def _split_top_level_system(norm: str) -> Optional[List[str]]:
     return None
 
 
-def _split_relation(tokens: List[Token]) -> Optional[Tuple[List[Token], str, List[Token]]]:
+def _split_relations(tokens: List[Token]) -> Tuple[List[List[Token]], List[str]]:
+    """Split top-level tokens at every REL token (=, <, >, <=, >=, !=)."""
+    segments: List[List[Token]] = []
+    ops: List[str] = []
+    current: List[Token] = []
     depth = 0
-    for idx, t in enumerate(tokens):
+    for t in tokens:
         if t.kind == "DELIM" and t.value in ("(", "{", "["):
             depth += 1
+            current.append(t)
         elif t.kind == "DELIM" and t.value in (")", "}", "]"):
             depth = max(0, depth - 1)
+            current.append(t)
         elif depth == 0 and t.kind == "REL":
-            return tokens[:idx], t.value, tokens[idx + 1 :]
+            segments.append(current)
+            ops.append(t.value)
+            current = []
+        else:
+            current.append(t)
+    segments.append(current)
+    return segments, ops
+
+
+def _is_function_def_lhs(lhs_tokens: List[Token]) -> Optional[str]:
+    """Check if LHS tokens match `f(x)`, `g(x)`, `h(x)`, `P(x)`, `Q(x)`."""
+    if (
+        len(lhs_tokens) == 4
+        and lhs_tokens[0].kind == "IDENT"
+        and lhs_tokens[0].value in ("f", "g", "h", "P", "Q")
+        and lhs_tokens[1].kind == "DELIM"
+        and lhs_tokens[1].value == "("
+        and lhs_tokens[2].kind == "IDENT"
+        and lhs_tokens[2].value == "x"
+        and lhs_tokens[3].kind == "DELIM"
+        and lhs_tokens[3].value == ")"
+    ):
+        return lhs_tokens[0].value
     return None
 
 
@@ -2153,6 +2925,7 @@ def _split_relation(tokens: List[Token]) -> Optional[Tuple[List[Token], str, Lis
 
 def solve_latex(raw_latex: str, angle_mode: str = "RAD") -> str:
     norm = normalize_latex(raw_latex)
+    display_input_latex = norm
     cases_parts = _extract_cases_parts(norm) if norm else None
     if cases_parts is not None:
         if len(cases_parts) == 0:
@@ -2164,7 +2937,8 @@ def solve_latex(raw_latex: str, angle_mode: str = "RAD") -> str:
             {
                 "ok": False,
                 "engine": "sympy",
-                "inputLatex": "",
+                "inputLatex": display_input_latex,
+                "angleMode": angle_mode,
                 "domain": "arithmetic",
                 "domainLabelTh": DOMAIN_LABELS_TH["arithmetic"],
                 "finalAnswerLatex": "",
@@ -2176,80 +2950,95 @@ def solve_latex(raw_latex: str, angle_mode: str = "RAD") -> str:
             ensure_ascii=False,
         )
 
+    def _finalize(res: Dict[str, Any]) -> str:
+        res["inputLatex"] = display_input_latex
+        res["angleMode"] = angle_mode
+        return json.dumps(res, ensure_ascii=False)
+
     try:
         # 1. Check systems of equations
         sys_parts = _split_top_level_system(norm)
         if sys_parts:
-            res = solve_system_of_equations(sys_parts, norm, angle_mode)
-            return json.dumps(res, ensure_ascii=False)
+            res = solve_system_of_equations(sys_parts, display_input_latex, angle_mode)
+            return _finalize(res)
 
         tokens = tokenize_latex(norm)
         if not tokens:
             raise ValueError("ไม่พบสัญลักษณ์ทางคณิตศาสตร์")
 
-        # 2. Check vector cross product: Matrix x Matrix (3D vectors)
+        # 2. Check matrix / determinant expressions (cross product now handled natively in LatexParser!)
         has_matrix = any(t.kind == "ENV" and t.value.startswith(("pmatrix", "bmatrix", "vmatrix", "matrix")) for t in tokens)
         has_det = any(t.kind == "FUNC" and t.value == "det" for t in tokens)
         if has_matrix or has_det:
-            # Handle explicit 3D cross product with \times before generic parser
-            if "\\times" in norm:
-                parts = norm.split("\\times")
-                if len(parts) == 2:
-                    m1 = LatexParser(tokenize_latex(parts[0]), angle_mode).parse_expression()
-                    m2 = LatexParser(tokenize_latex(parts[1]), angle_mode).parse_expression()
-                    if isinstance(m1, Matrix) and isinstance(m2, Matrix) and sorted(m1.shape) == [1, 3] and sorted(m2.shape) == [1, 3]:
-                        v1 = m1.reshape(3, 1)
-                        v2 = m2.reshape(3, 1)
-                        cross = v1.cross(v2)
-                        res = {
-                            "ok": True,
-                            "engine": "sympy",
-                            "inputLatex": norm,
-                            "domain": "matrix_vector",
-                            "domainLabelTh": DOMAIN_LABELS_TH["matrix_vector"],
-                            "finalAnswerLatex": sp_latex(cross),
-                            "finalAnswerPlain": str(cross.tolist()),
-                            "alternativeForms": [],
-                            "methods": [
-                                {
-                                    "id": "vector-cross",
-                                    "nameTh": "วิธีหาผลคูณเชิงเวกเตอร์ (Cross Product)",
-                                    "descriptionTh": "คำนวณดีเทอร์มิแนนต์กับเวกเตอร์หนึ่งหน่วย i, j, k",
-                                    "steps": [
-                                        make_step(
-                                            "vc-1",
-                                            "ตั้งเมทริกซ์ผลคูณไขว้ 3 มิติ",
-                                            "นำเวกเตอร์ u และ v มาเรียงในดีเทอร์มิแนนต์กับ i, j, k",
-                                            "u × v = (u₂v₃ - u₃v₂)i - (u₁v₃ - u₃v₁)j + (u₁v₂ - u₂v₁)k",
-                                            norm,
-                                            r"\mathbf{u} \times \mathbf{v} = \begin{vmatrix} \mathbf{i} & \mathbf{j} & \mathbf{k} \\ u_1 & u_2 & u_3 \\ v_1 & v_2 & v_3 \end{vmatrix}",
-                                        ),
-                                        make_step(
-                                            "vc-2",
-                                            "คำนวณองค์ประกอบแต่ละแกน",
-                                            "หาค่าองค์ประกอบแกน x, y, z ของเวกเตอร์ผลลัพธ์",
-                                            "เวกเตอร์ผลลัพธ์จะตั้งฉากกับทั้งเวกเตอร์ u และ v",
-                                            sp_latex(cross),
-                                        ),
-                                    ],
-                                }
+            res = solve_matrix_expression(tokens, display_input_latex, angle_mode)
+            return _finalize(res)
+
+        # 3. Check relations (=, <, >, <=, >=, !=) including compound inequalities
+        segments, ops = _split_relations(tokens)
+        if ops:
+            if any(not seg for seg in segments):
+                raise ValueError("สมการหรืออสมการไม่สมบูรณ์ทั้งฝั่งซ้ายและฝั่งขวา")
+
+            if len(ops) > 1:
+                if "=" in ops:
+                    raise ValueError("ไม่รองรับเครื่องหมาย '=' หลายตัวในสมการเดียว กรุณาแยกด้วย ';' หรือขึ้นบรรทัดใหม่")
+                parsed_segs = []
+                for seg in segments:
+                    p_seg = LatexParser(seg, angle_mode)
+                    parsed_segs.append(p_seg.parse_expression())
+                    if p_seg.pos < len(seg):
+                        raise ValueError("มีสัญลักษณ์ส่วนเกินที่ไม่สามารถแปลความได้")
+                res = solve_compound_inequality(parsed_segs, ops, display_input_latex)
+                return _finalize(res)
+
+            lhs_tokens, rel_op, rhs_tokens = segments[0], ops[0], segments[1]
+
+            # Check f(x) = ... graphing shortcut before parsing f(x) as f * x
+            fn_name = _is_function_def_lhs(lhs_tokens) if rel_op == "=" else None
+            if fn_name is not None:
+                p_rhs = LatexParser(rhs_tokens, angle_mode)
+                rhs = p_rhs.parse_expression()
+                if p_rhs.pos < len(rhs_tokens):
+                    raise ValueError("มีสัญลักษณ์ส่วนเกินที่ไม่สามารถแปลความได้")
+                x_sym = Symbol("x", real=True)
+                simp_rhs = simplify(rhs)
+                graph = build_graph_for_univariate(simp_rhs, label=f"{fn_name}(x) = {sp_latex(simp_rhs)}")
+                fact_rhs = factor(simp_rhs)
+                res = {
+                    "ok": True,
+                    "engine": "sympy",
+                    "inputLatex": display_input_latex,
+                    "domain": "graphing",
+                    "domainLabelTh": DOMAIN_LABELS_TH["graphing"],
+                    "finalAnswerLatex": f"{fn_name}(x) = {sp_latex(simp_rhs)}",
+                    "finalAnswerPlain": f"{fn_name}(x) = {simp_rhs}",
+                    "alternativeForms": [{"labelTh": "แยกตัวประกอบ", "latex": f"{fn_name}(x) = {sp_latex(fact_rhs)}"}] if sp_latex(fact_rhs) != sp_latex(simp_rhs) else [],
+                    "methods": [
+                        {
+                            "id": "graph-fn",
+                            "nameTh": "วิเคราะห์ฟังก์ชันและกราฟ 2 มิติ",
+                            "descriptionTh": "หาจุดตัดแกน X, จุดตัดแกน Y และจุดสูงสุด/ต่ำสุดสัมพัทธ์",
+                            "steps": [
+                                make_step(
+                                    "gr-1",
+                                    f"จัดรูปฟังก์ชัน {fn_name}(x)",
+                                    "เตรียมฟังก์ชันและหาลักษณะสำคัญบนระนาบพิกัดฉาก",
+                                    "จุดตัดแกน Y หาจาก x = 0, จุดตัดแกน X หาจาก f(x) = 0 และจุดวิกฤตหาจาก f'(x) = 0",
+                                    f"{fn_name}(x) = {sp_latex(simp_rhs)}",
+                                )
                             ],
                         }
-                        return json.dumps(res, ensure_ascii=False)
+                    ],
+                    "graph": graph,
+                }
+                return _finalize(res)
 
-            res = solve_matrix_expression(tokens, norm, angle_mode)
-            return json.dumps(res, ensure_ascii=False)
-
-        # 3. Check relation (=, <, >, <=, >=, !=)
-        rel_split = _split_relation(tokens)
-        if rel_split:
-            lhs_tokens, rel_op, rhs_tokens = rel_split
-            if not lhs_tokens or not rhs_tokens:
-                raise ValueError("สมการไม่สมบูรณ์ทั้งฝั่งซ้ายและฝั่งขวา")
             p_lhs = LatexParser(lhs_tokens, angle_mode)
             p_rhs = LatexParser(rhs_tokens, angle_mode)
             lhs = p_lhs.parse_expression()
             rhs = p_rhs.parse_expression()
+            if p_lhs.pos < len(lhs_tokens) or p_rhs.pos < len(rhs_tokens):
+                raise ValueError("มีสัญลักษณ์ส่วนเกินที่ไม่สามารถแปลความได้")
 
             # Check y = f(x) graphing shortcut
             y_sym = Symbol("y", real=True)
@@ -2257,15 +3046,16 @@ def solve_latex(raw_latex: str, angle_mode: str = "RAD") -> str:
             if rel_op == "=" and lhs == y_sym and x_sym in rhs.free_symbols and y_sym not in rhs.free_symbols:
                 simp_rhs = simplify(rhs)
                 graph = build_graph_for_univariate(simp_rhs, label=f"y = {sp_latex(simp_rhs)}")
+                fact_rhs = factor(simp_rhs)
                 res = {
                     "ok": True,
                     "engine": "sympy",
-                    "inputLatex": norm,
+                    "inputLatex": display_input_latex,
                     "domain": "graphing",
                     "domainLabelTh": DOMAIN_LABELS_TH["graphing"],
                     "finalAnswerLatex": f"y = {sp_latex(simp_rhs)}",
                     "finalAnswerPlain": f"y = {simp_rhs}",
-                    "alternativeForms": [{"labelTh": "แยกตัวประกอบ", "latex": f"y = {sp_latex(factor(simp_rhs))}"}] if sp_latex(factor(simp_rhs)) != sp_latex(simp_rhs) else [],
+                    "alternativeForms": [{"labelTh": "แยกตัวประกอบ", "latex": f"y = {sp_latex(fact_rhs)}"}] if sp_latex(fact_rhs) != sp_latex(simp_rhs) else [],
                     "methods": [
                         {
                             "id": "graph-fn",
@@ -2284,13 +3074,13 @@ def solve_latex(raw_latex: str, angle_mode: str = "RAD") -> str:
                     ],
                     "graph": graph,
                 }
-                return json.dumps(res, ensure_ascii=False)
+                return _finalize(res)
 
             if rel_op == "=":
-                res = solve_algebra_equation(lhs, rhs, norm)
+                res = solve_algebra_equation(lhs, rhs, display_input_latex)
             else:
-                res = solve_inequality(lhs, rhs, rel_op, norm)
-            return json.dumps(res, ensure_ascii=False)
+                res = solve_inequality(lhs, rhs, rel_op, display_input_latex)
+            return _finalize(res)
 
         # 4. General single expression (Calculus / Algebra / Trig & Log / Arithmetic)
         parser = LatexParser(tokens, angle_mode)
@@ -2298,16 +3088,16 @@ def solve_latex(raw_latex: str, angle_mode: str = "RAD") -> str:
         if parser.pos < len(tokens):
             raise ValueError("มีสัญลักษณ์ส่วนเกินที่ไม่สามารถแปลความได้")
 
-        if parser.used_calculus or expr.has(sp.Derivative, Integral, Limit, Sum):
-            res = solve_calculus(expr, norm)
-            return json.dumps(res, ensure_ascii=False)
+        if parser.used_calculus or expr.has(sp.Derivative, Integral, Limit, Sum, Product):
+            res = solve_calculus(expr, display_input_latex, angle_mode)
+            return _finalize(res)
 
         if expr.free_symbols:
-            res = solve_algebra_expression(expr, norm)
-            return json.dumps(res, ensure_ascii=False)
+            res = solve_algebra_expression(expr, display_input_latex)
+            return _finalize(res)
 
-        res = solve_arithmetic_or_trig(expr, norm, parser.used_trig_or_log, angle_mode)
-        return json.dumps(res, ensure_ascii=False)
+        res = solve_arithmetic_or_trig(expr, display_input_latex, parser.used_trig_or_log, angle_mode)
+        return _finalize(res)
 
     except ZeroDivisionError:
         err_msg = "เกิดการหารด้วยศูนย์ (ไม่สามารถคำนวณได้)"
@@ -2318,7 +3108,8 @@ def solve_latex(raw_latex: str, angle_mode: str = "RAD") -> str:
         {
             "ok": False,
             "engine": "sympy",
-            "inputLatex": norm,
+            "inputLatex": display_input_latex,
+            "angleMode": angle_mode,
             "domain": "arithmetic",
             "domainLabelTh": DOMAIN_LABELS_TH["arithmetic"],
             "finalAnswerLatex": "",

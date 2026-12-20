@@ -11,6 +11,10 @@ interface WorkerRequest {
 let pyodideInstance: any = null;
 let readyPromise: Promise<void> | null = null;
 
+// Single-slot latest-wins queue so queued intermediate requests never pile up
+let pendingLatest: WorkerRequest | null = null;
+let isProcessing = false;
+
 async function initPyodide(): Promise<void> {
   try {
     self.postMessage({ type: 'status', status: 'loading' });
@@ -51,36 +55,77 @@ import sympy
     self.postMessage({ type: 'status', status: 'ready' });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
+    pyodideInstance = null;
+    readyPromise = null;
     self.postMessage({ type: 'status', status: 'error', error: message });
     throw err;
   }
 }
 
-readyPromise = initPyodide();
+function ensureReady(): Promise<void> {
+  if (pyodideInstance) return Promise.resolve();
+  if (!readyPromise) {
+    readyPromise = initPyodide();
+    // Prevent unhandled rejection at module/worker level; callers awaiting readyPromise still receive rejection
+    readyPromise.catch(() => {});
+  }
+  return readyPromise;
+}
 
-self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
+// Kick off eager Pyodide initialization on worker startup
+void ensureReady().catch(() => {});
+
+async function processQueue(): Promise<void> {
+  if (isProcessing) return;
+  isProcessing = true;
+  try {
+    while (pendingLatest) {
+      const msg = pendingLatest;
+      pendingLatest = null;
+
+      try {
+        await ensureReady();
+
+        // If a newer request superseded this one while waiting for init, skip it
+        if (pendingLatest) {
+          self.postMessage({ type: 'result', id: msg.id, cancelled: true });
+          continue;
+        }
+
+        // Invoke solve_latex(latex, angle_mode) directly without shared mutable Python globals
+        const solveFn = pyodideInstance.globals.get('solve_latex');
+        let jsonStr: string;
+        try {
+          jsonStr = String(solveFn(msg.latex, msg.angleMode));
+        } finally {
+          if (solveFn && typeof solveFn.destroy === 'function') {
+            solveFn.destroy();
+          }
+        }
+
+        self.postMessage({ type: 'result', id: msg.id, jsonStr });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        self.postMessage({
+          type: 'result',
+          id: msg.id,
+          error: message,
+        });
+      }
+    }
+  } finally {
+    isProcessing = false;
+  }
+}
+
+self.onmessage = (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
   if (!msg || msg.type !== 'solve') return;
 
-  try {
-    if (!readyPromise) {
-      readyPromise = initPyodide();
-    }
-    await readyPromise;
-
-    pyodideInstance.globals.set('_mc_latex', msg.latex);
-    pyodideInstance.globals.set('_mc_angle', msg.angleMode);
-    const jsonStr = (await pyodideInstance.runPythonAsync(
-      'solve_latex(_mc_latex, _mc_angle)',
-    )) as string;
-
-    self.postMessage({ type: 'result', id: msg.id, jsonStr });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    self.postMessage({
-      type: 'result',
-      id: msg.id,
-      error: message,
-    });
+  // Drop any queued-but-unstarted intermediate request in favor of the latest input
+  if (pendingLatest) {
+    self.postMessage({ type: 'result', id: pendingLatest.id, cancelled: true });
   }
+  pendingLatest = msg;
+  void processQueue();
 };

@@ -1,9 +1,9 @@
-import { BookOpen, GraduationCap } from 'lucide-react';
+import { BookOpen, GraduationCap, Loader2 } from 'lucide-react';
 import { useRef } from 'react';
 import { SolveResult } from '../engine/types';
 import { ThemeMode } from '../store/useCalculatorStore';
 import { ExportActions } from './ExportActions';
-import { KatexMath } from './KatexMath';
+import { KatexMath, shouldPrefixEquals } from './KatexMath';
 
 interface StepByStepViewProps {
   result: SolveResult | null;
@@ -38,7 +38,7 @@ export function StepByStepView({
   if (result && !result.ok) {
     return (
       <div className="rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 p-4 text-sm text-rose-700 dark:text-rose-300">
-        {result.errorTh}
+        {result.errorTh || 'ไม่สามารถประมวลผลโจทย์นี้ได้ กรุณาตรวจสอบรูปแบบสมการ'}
       </div>
     );
   }
@@ -46,16 +46,23 @@ export function StepByStepView({
   const methods = result?.methods ?? [];
   const activeMethod =
     methods.find((m) => m.id === selectedMethodId) ?? methods[0] ?? null;
+  const prefixEquals = result ? shouldPrefixEquals(result.finalAnswerLatex) : false;
 
   return (
     <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#1c202a] shadow-xs overflow-hidden">
       {/* Compact Header */}
       <div className="flex items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#161922]">
-        <div className="flex items-center gap-2">
-          <BookOpen className="w-4 h-4 text-rose-700 dark:text-rose-400" />
+        <div className="flex items-center gap-2 min-w-0">
+          <BookOpen className="w-4 h-4 text-rose-700 dark:text-rose-400 shrink-0" />
           <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
             วิธีทำ
           </h2>
+          {isSolving && result && (
+            <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 truncate">
+              <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+              <span>กำลังวิเคราะห์...</span>
+            </span>
+          )}
         </div>
 
         {/* Toggle Switch: ละเอียด */}
@@ -64,7 +71,7 @@ export function StepByStepView({
           role="switch"
           aria-checked={detailedMode}
           onClick={onToggleDetailedMode}
-          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border transition ${
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border transition shrink-0 ${
             detailedMode
               ? 'bg-amber-500/15 border-amber-500/50 text-amber-800 dark:text-amber-300'
               : 'bg-white dark:bg-[#232834] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#2b3140]'
@@ -84,7 +91,21 @@ export function StepByStepView({
 
       {/* Solution Content */}
       <div ref={exportRef} className="p-4 space-y-3.5">
-        {result && (
+        {isSolving && !result ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="py-6 flex flex-col items-center justify-center gap-3 text-slate-500 dark:text-slate-400"
+          >
+            <Loader2 className="w-6 h-6 animate-spin text-rose-600 dark:text-rose-400" />
+            <span className="text-xs font-medium">กำลังคำนวณวิธีทำทีละขั้น...</span>
+            <div className="w-full max-w-md space-y-2 pt-1">
+              <div className="h-3.5 rounded-md bg-slate-200/70 dark:bg-slate-800 animate-pulse w-3/4 mx-auto" />
+              <div className="h-10 rounded-xl bg-slate-100 dark:bg-slate-800/70 animate-pulse" />
+              <div className="h-10 rounded-xl bg-slate-100 dark:bg-slate-800/70 animate-pulse w-5/6 mx-auto" />
+            </div>
+          </div>
+        ) : result ? (
           <>
             {/* Compact Problem -> Answer header */}
             <div className="rounded-xl bg-slate-50 dark:bg-[#151821] border border-slate-200/80 dark:border-slate-800 p-3 space-y-1.5">
@@ -92,7 +113,8 @@ export function StepByStepView({
                 <KatexMath latex={result.inputLatex} />
               </div>
               <div className="pt-1.5 border-t border-slate-200/80 dark:border-slate-800 text-lg sm:text-xl font-bold text-rose-700 dark:text-rose-400 overflow-x-auto">
-                = <KatexMath latex={result.finalAnswerLatex} />
+                {prefixEquals ? '= ' : ''}
+                <KatexMath latex={result.finalAnswerLatex} />
               </div>
               {result.alternativeForms.length > 0 && (
                 <div className="pt-1 flex flex-wrap gap-1.5">
@@ -172,13 +194,19 @@ export function StepByStepView({
               </div>
             )}
           </>
-        )}
+        ) : null}
       </div>
 
       {/* Compact Export Footer */}
       {result && (
         <div className="px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-[#161922]">
-          <ExportActions result={result} cardRef={exportRef} theme={theme} />
+          <ExportActions
+            result={result}
+            cardRef={exportRef}
+            theme={theme}
+            selectedMethodId={activeMethod?.id}
+            detailedMode={detailedMode}
+          />
         </div>
       )}
     </div>

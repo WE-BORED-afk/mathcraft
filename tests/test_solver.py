@@ -180,6 +180,196 @@ class TestMathCraftSolver(unittest.TestCase):
         self.assertIn("จำนวนคละ", alt_labels)
         self.assertIn("ทศนิยม", alt_labels)
 
+    def test_9_general_equations_and_function_defs(self):
+        r_cubic = self.solve(r"x^3 - 8 = 0")
+        self.assertValidSteps(r_cubic)
+        self.assertIn("x = 2", r_cubic["finalAnswerPlain"])
+
+        r_trig_rad = self.solve(r"\sin(x) = \frac{1}{2}", "RAD")
+        self.assertValidSteps(r_trig_rad)
+        self.assertIn("pi/6", r_trig_rad["finalAnswerPlain"])
+
+        r_trig_deg = self.solve(r"\sin(x) = \frac{1}{2}", "DEG")
+        self.assertValidSteps(r_trig_deg)
+        self.assertIn("30", r_trig_deg["finalAnswerPlain"])
+
+        r_exp = self.solve(r"2^x = 8")
+        self.assertValidSteps(r_exp)
+        self.assertEqual(r_exp["finalAnswerPlain"], "x = 3")
+
+        r_ln = self.solve(r"\ln(x) = 2")
+        self.assertValidSteps(r_ln)
+        self.assertIn("exp(2)", r_ln["finalAnswerPlain"])
+
+        r_rat = self.solve(r"\frac{1}{x} = 2")
+        self.assertValidSteps(r_rat)
+        self.assertEqual(r_rat["finalAnswerPlain"], "x = 1/2")
+
+        r_abs = self.solve(r"|x - 1| = 3")
+        self.assertValidSteps(r_abs)
+        self.assertIn("-2", r_abs["finalAnswerPlain"])
+        self.assertIn("4", r_abs["finalAnswerPlain"])
+
+        r_multi = self.solve(r"x + y = 5")
+        self.assertValidSteps(r_multi)
+        self.assertEqual(r_multi["finalAnswerPlain"], "x = 5 - y")
+
+        r_fn = self.solve(r"f(x) = x^2 - 4")
+        self.assertValidSteps(r_fn)
+        self.assertEqual(r_fn["domain"], "graphing")
+        self.assertIsNotNone(r_fn.get("graph"))
+
+        # Complex quadratic should not crash on disc >= 0
+        r_cquad = self.solve(r"x^2 + (1+i)x + 1 = 0")
+        self.assertValidSteps(r_cquad)
+
+        # Extraneous root check
+        r_ext = self.solve(r"\frac{x^2 - 1}{x - 1} = 2")
+        self.assertValidSteps(r_ext)
+        self.assertEqual(r_ext["finalAnswerPlain"], "No solution")
+
+        # Quadratic formula step should render -(-5), never --5
+        r_q = self.solve(r"x^2 - 5x + 6 = 0")
+        qf_method = next(m for m in r_q["methods"] if m["id"] == "quadratic-formula")
+        self.assertNotIn("--5", qf_method["steps"][2]["expressionLatex"])
+        self.assertIn("-(-5)", qf_method["steps"][2]["expressionLatex"])
+
+    def test_10_graphs_with_pi_and_trig_in_deg_mode(self):
+        r_sin_deg = self.solve(r"y = \sin(x)", "DEG")
+        self.assertValidSteps(r_sin_deg)
+        self.assertIsNotNone(r_sin_deg.get("graph"))
+        self.assertIn("Math.PI", r_sin_deg["graph"]["curves"][0]["exprJs"])
+
+        r_pi = self.solve(r"y = \pi x^2", "RAD")
+        self.assertValidSteps(r_pi)
+        self.assertIsNotNone(r_pi.get("graph"))
+        self.assertIn("Math.PI", r_pi["graph"]["curves"][0]["exprJs"])
+
+        for fn in (r"\cot(x)", r"\sec(x)", r"\csc(x)"):
+            r_fn = self.solve(f"y = {fn}", "DEG")
+            self.assertValidSteps(r_fn)
+            self.assertIsNotNone(r_fn.get("graph"), f"Missing graph for y = {fn}")
+
+        # Transcendental curve should stay fast and produce valid graph
+        r_sinc = self.solve(r"y = \frac{\sin(x)}{x}", "RAD")
+        self.assertValidSteps(r_sinc)
+        self.assertIsNotNone(r_sinc.get("graph"))
+
+    def test_11_bound_variables_and_calculus_edge_cases(self):
+        self.assertEqual(self.solve(r"\sum_{i=1}^{5} i^2")["finalAnswerPlain"], "55")
+        self.assertEqual(self.solve(r"\sum_{i=1}^{10} i")["finalAnswerPlain"], "55")
+        self.assertEqual(self.solve(r"\prod_{i=1}^{5} i")["finalAnswerPlain"], "120")
+        self.assertEqual(self.solve(r"\frac{d}{di}(i^2)")["finalAnswerPlain"], "2*i")
+        self.assertEqual(self.solve(r"\int i \, di")["finalAnswerPlain"], "i**2/2 + C")
+        # Free i remains imaginary unit
+        self.assertEqual(self.solve(r"i^2")["finalAnswerPlain"], "-1")
+
+        # Unparenthesized derivatives and \frac{d}{dx+1}
+        self.assertEqual(self.solve(r"\frac{d}{dx} x^2")["finalAnswerPlain"], "2*x")
+        self.assertEqual(self.solve(r"\frac{d}{dx} 2x")["finalAnswerPlain"], "2")
+        r_non_deriv = self.solve(r"\frac{d}{dx + 1}")
+        self.assertValidSteps(r_non_deriv)
+        self.assertEqual(r_non_deriv["domain"], "algebra")
+
+        # \int \frac{dx}{x} and ln_notation
+        r_int_ln = self.solve(r"\int \frac{dx}{x}")
+        self.assertValidSteps(r_int_ln)
+        self.assertIn(r"\ln", r_int_ln["finalAnswerLatex"])
+
+        # Improper / singular definite integral steps avoid NaN
+        r_def_ln = self.solve(r"\int_{0}^{1} \ln(x) dx")
+        self.assertValidSteps(r_def_ln)
+        self.assertEqual(r_def_ln["finalAnswerPlain"], "-1")
+        for st in r_def_ln["methods"][0]["steps"]:
+            self.assertNotIn("NaN", st["expressionLatex"])
+
+        # DEG mode note in calculus trig
+        r_lim_deg = self.solve(r"\lim_{x \to 0} \frac{\sin(x)}{x}", "DEG")
+        self.assertValidSteps(r_lim_deg)
+        self.assertIn("DEG", r_lim_deg["methods"][0]["steps"][0]["summaryTh"])
+
+    def test_12_compound_inequalities_relations_and_strict_parsing(self):
+        r_comp1 = self.solve(r"1 < x < 5")
+        self.assertValidSteps(r_comp1)
+        self.assertEqual(r_comp1["finalAnswerPlain"], "Interval.open(1, 5)")
+
+        r_comp2 = self.solve(r"-2 \le x \le 3")
+        self.assertValidSteps(r_comp2)
+        self.assertEqual(r_comp2["finalAnswerPlain"], "Interval(-2, 3)")
+
+        # Constant / tautological inequalities
+        self.assertEqual(self.solve(r"x + 1 < x + 2")["finalAnswerLatex"], r"x \in \mathbb{R}")
+        self.assertEqual(self.solve(r"x + 1 > x + 2")["finalAnswerLatex"], r"\emptyset")
+        self.assertEqual(self.solve(r"2 < 3")["finalAnswerPlain"], "True")
+        self.assertEqual(self.solve(r"5 < 3")["finalAnswerPlain"], "False")
+
+        # Chained equality and trailing tokens must be rejected
+        self.assertFalse(self.solve(r"x + 1 = 2 = 3")["ok"])
+        self.assertFalse(self.solve(r"x + 1 = 2)")["ok"])
+        self.assertFalse(
+            self.solve(r"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix} = \begin{pmatrix} 5 & 6 \\ 7 & 8 \end{pmatrix}")["ok"]
+        )
+
+    def test_13_matrices_systems_mixed_fractions_and_parser_polish(self):
+        # Unbraced & nested mixed fractions and unbraced frac/sqrt/log
+        self.assertEqual(self.solve(r"2\:\frac12")["finalAnswerPlain"], "5/2")
+        self.assertEqual(self.solve(r"-2\:\frac12")["finalAnswerPlain"], "-5/2")
+        self.assertEqual(self.solve(r"1\:\frac{\sqrt{4}}{3}")["finalAnswerPlain"], "5/3")
+        self.assertEqual(self.solve(r"\frac12 + \frac13")["finalAnswerPlain"], "5/6")
+        self.assertEqual(self.solve(r"\sqrt9 + \log_2(8)")["finalAnswerPlain"], "6")
+
+        # Matrix cells with \times, cross product precedence, unbraced ^T, Matrix/scalar, non-square vmatrix
+        self.assertEqual(
+            self.solve(r"\begin{pmatrix} 2 \times 3 & 1 \\ 0 & 4 \end{pmatrix}")["finalAnswerPlain"],
+            "[[6, 1], [0, 4]]",
+        )
+        self.assertEqual(
+            self.solve(
+                r"\begin{pmatrix} 1 \\ 0 \\ 0 \end{pmatrix} \times \begin{pmatrix} 0 \\ 1 \\ 0 \end{pmatrix} + \begin{pmatrix} 1 \\ 1 \\ 1 \end{pmatrix}"
+            )["finalAnswerPlain"],
+            "[[1], [1], [2]]",
+        )
+        self.assertEqual(
+            self.solve(r"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}^T")["finalAnswerPlain"],
+            "[[1, 3], [2, 4]]",
+        )
+        self.assertEqual(
+            self.solve(r"\begin{pmatrix} 2 & 4 \\ 6 & 8 \end{pmatrix} / 2")["finalAnswerPlain"],
+            "[[1, 2], [3, 4]]",
+        )
+        r_nsq = self.solve(r"\begin{vmatrix} 1 & 2 & 3 \\ 4 & 5 & 6 \end{vmatrix}")
+        self.assertFalse(r_nsq["ok"])
+        self.assertIn("จัตุรัส", r_nsq["errorTh"])
+
+        # Nonlinear system returns ALL solutions
+        r_nonlin = self.solve(r"y = x^2; y = x + 2")
+        self.assertValidSteps(r_nonlin)
+        self.assertIn("-1", r_nonlin["finalAnswerPlain"])
+        self.assertIn("2", r_nonlin["finalAnswerPlain"])
+        self.assertIn("4", r_nonlin["finalAnswerPlain"])
+
+        # \left\{\begin{cases}...\right. and single-line cases preserving inputLatex
+        r_wrapped_cases = self.solve(r"\left\{\begin{cases} 2x + y = 7 \\ x - y = 2 \end{cases}\right.")
+        self.assertValidSteps(r_wrapped_cases)
+        self.assertIn("x = 3", r_wrapped_cases["finalAnswerPlain"])
+
+        r_single_cases = self.solve(r"\begin{cases} 3x - 6 = 0 \\ \end{cases}")
+        self.assertValidSteps(r_single_cases)
+        self.assertIn(r"\begin{cases}", r_single_cases["inputLatex"])
+
+        # Real odd roots, unknown commands rejected, 2!^3, |-2||-3|, \sin -x, no duplicate alts
+        self.assertEqual(self.solve(r"\sqrt[3]{-8}")["finalAnswerPlain"], "-2")
+        self.assertFalse(self.solve(r"5 \pm 3")["ok"])
+        self.assertFalse(self.solve(r"\frac{\partial}{\partial x}(x^2)")["ok"])
+        self.assertEqual(self.solve(r"2!^3")["finalAnswerPlain"], "8")
+        self.assertEqual(self.solve(r"2^3!")["finalAnswerPlain"], "64")
+        self.assertEqual(self.solve(r"|-2||-3|")["finalAnswerPlain"], "6")
+        self.assertEqual(self.solve(r"\sin -x")["finalAnswerPlain"], "-sin(x)")
+
+        r_expr = self.solve(r"x^2 - 4")
+        alt_latexes = [a["latex"] for a in r_expr["alternativeForms"]]
+        self.assertNotIn(r_expr["finalAnswerLatex"], alt_latexes)
+
 
 if __name__ == "__main__":
     unittest.main()

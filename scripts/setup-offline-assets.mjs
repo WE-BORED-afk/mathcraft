@@ -56,16 +56,67 @@ function setupPyodideRuntime() {
   }
 }
 
+function resolvePythonBin() {
+  for (const bin of ['python', 'python3']) {
+    try {
+      execFileSync(bin, ['--version'], { stdio: 'ignore' });
+      return bin;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return null;
+}
+
+function parseWheelVersion(filename) {
+  const parts = filename.split('-');
+  const ver = parts[1] ?? '0';
+  return ver.split('.').map((seg) => {
+    const n = Number.parseInt(seg, 10);
+    return Number.isFinite(n) ? n : 0;
+  });
+}
+
+function compareVersions(a, b) {
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+function pickLatestWheels(files) {
+  const byPkg = new Map();
+  for (const file of files) {
+    const pkg = file.split('-')[0].toLowerCase();
+    const prev = byPkg.get(pkg);
+    if (!prev || compareVersions(parseWheelVersion(file), parseWheelVersion(prev)) > 0) {
+      byPkg.set(pkg, file);
+    }
+  }
+  const latest = Array.from(byPkg.values()).sort();
+  return [
+    ...latest.filter((w) => w.startsWith('mpmath-')),
+    ...latest.filter((w) => w.startsWith('sympy-')),
+    ...latest.filter((w) => !w.startsWith('mpmath-') && !w.startsWith('sympy-')),
+  ];
+}
+
 function setupSympyWheels() {
   ensureDir(wheelsDir);
   const existing = fs.readdirSync(wheelsDir).filter((f) => f.endsWith('.whl'));
   const hasMpmath = existing.some((f) => f.startsWith('mpmath-'));
   const hasSympy = existing.some((f) => f.startsWith('sympy-'));
+  const pythonBin = resolvePythonBin();
 
   if (!hasMpmath || !hasSympy) {
-    console.log('[setup-offline-assets] Downloading pure-Python sympy & mpmath wheels...');
+    if (!pythonBin) {
+      throw new Error('Neither "python" nor "python3" was found to download sympy & mpmath wheels.');
+    }
+    console.log(`[setup-offline-assets] Downloading pure-Python sympy & mpmath wheels using ${pythonBin}...`);
     execFileSync(
-      'python',
+      pythonBin,
       ['-m', 'pip', 'download', '--only-binary=:all:', '--no-deps', 'mpmath', 'sympy', '-d', wheelsDir],
       { stdio: 'inherit' },
     );
@@ -74,12 +125,8 @@ function setupSympyWheels() {
   }
 
   const allWheels = fs.readdirSync(wheelsDir).filter((f) => f.endsWith('.whl')).sort();
-  // Ensure mpmath loads before sympy
-  const ordered = [
-    ...allWheels.filter((w) => w.startsWith('mpmath-')),
-    ...allWheels.filter((w) => w.startsWith('sympy-')),
-    ...allWheels.filter((w) => !w.startsWith('mpmath-') && !w.startsWith('sympy-')),
-  ];
+  // Keep only the latest version per package and ensure mpmath loads before sympy
+  const ordered = pickLatestWheels(allWheels);
 
   fs.writeFileSync(
     path.join(wheelsDir, 'manifest.json'),
@@ -95,7 +142,10 @@ function setupSympyWheels() {
     const stamp = ordered.join('|');
     const prevStamp = fs.existsSync(marker) ? fs.readFileSync(marker, 'utf-8').trim() : '';
     if (prevStamp !== stamp) {
-      const pyScript = `
+      if (!pythonBin) {
+        console.log('[setup-offline-assets] Skipping .pylibs extraction (python/python3 unavailable).');
+      } else {
+        const pyScript = `
 import os, sys, zipfile
 wheels_dir = sys.argv[1]
 dest_dir = sys.argv[2]
@@ -104,11 +154,12 @@ for name in sys.argv[3:]:
         zf.extractall(dest_dir)
 print("Extracted wheels to", dest_dir)
 `;
-      try {
-        execFileSync('python', ['-c', pyScript, wheelsDir, pylibsDir, ...ordered], { stdio: 'inherit' });
-        fs.writeFileSync(marker, stamp, 'utf-8');
-      } catch (err) {
-        console.log('[setup-offline-assets] Skipping .pylibs extraction (python unavailable):', err.message);
+        try {
+          execFileSync(pythonBin, ['-c', pyScript, wheelsDir, pylibsDir, ...ordered], { stdio: 'inherit' });
+          fs.writeFileSync(marker, stamp, 'utf-8');
+        } catch (err) {
+          console.log('[setup-offline-assets] Skipping .pylibs extraction (python unavailable):', err.message);
+        }
       }
     }
   } else {
