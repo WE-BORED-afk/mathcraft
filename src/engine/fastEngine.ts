@@ -20,6 +20,22 @@ const evalScope: Record<string, unknown> = {
   logTen: (x: number) => Math.log10(x),
   logBase: (x: number, base: number) => Math.log(x) / Math.log(base),
   exp: (x: number) => Math.exp(x),
+  binom: (n: number, k: number) => {
+    if (!Number.isInteger(n) || !Number.isInteger(k) || n < 0 || k < 0) {
+      throw new Error('binom requires non-negative integers');
+    }
+    if (k > n) return 0;
+    const kk = Math.min(k, n - k);
+    let res = 1;
+    for (let i = 1; i <= kk; i++) {
+      res = (res * (n - kk + i)) / i;
+    }
+    const rounded = Math.round(res);
+    if (!Number.isSafeInteger(rounded)) {
+      throw new Error('binom overflow');
+    }
+    return rounded;
+  },
 
   // DEG mode trig & inverse trig
   sinDeg: (x: number) => snapTrigZero(x, Math.sin(x * DEG_TO_RAD)),

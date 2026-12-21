@@ -78,6 +78,35 @@ function replaceMixedFractions(input: string): string {
 }
 
 /**
+ * Normalize unbraced `\binom` arguments (e.g. MathLive's `\binom42`, `\binom{10}3`, `\binom4{10}`)
+ * into canonical `\binom{n}{k}` form. Kept strictly aligned with `normalize_binom_args` in `solver.py`.
+ */
+function normalizeBinomArgs(input: string): string {
+  const re = /\\binom(?![a-zA-Z])/g;
+  let out = '';
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = re.exec(input)) !== null) {
+    const matchStart = match.index;
+    if (matchStart < lastIdx) continue;
+    const afterCmd = matchStart + match[0].length;
+    const argA = readLatexArg(input, afterCmd);
+    if (!argA) continue;
+    const argB = readLatexArg(input, argA.nextCursor);
+    if (!argB) continue;
+
+    out += input.slice(lastIdx, matchStart);
+    out += `\\binom{${normalizeBinomArgs(argA.arg)}}{${normalizeBinomArgs(argB.arg)}}`;
+    lastIdx = argB.nextCursor;
+    re.lastIndex = lastIdx;
+  }
+
+  if (lastIdx === 0) return input;
+  return out + input.slice(lastIdx);
+}
+
+/**
  * Normalize MathLive-specific LaTeX wrappers and whitespace into canonical LaTeX.
  * Kept strictly aligned with `normalize_latex` in `solver.py`.
  */
@@ -94,12 +123,16 @@ export function normalizeLatex(raw: string): string {
   );
   // Convert mixed fractions (both braced/nested and unbraced MathLive output like 2\:\frac12)
   s = replaceMixedFractions(s);
+  // Normalize unbraced \binom42 -> \binom{4}{2}
+  s = normalizeBinomArgs(s);
   s = s.replace(/\\[,;:!]/g, ' ');
   s = s.replace(/\\left\s*/g, '');
   s = s.replace(/\\right\s*/g, '');
   s = s.replace(/\\differentialD/g, 'd');
   s = s.replace(/\\mathrm\{d\}/g, 'd');
-  s = s.replace(/\\operatorname\{([^}]+)\}/g, '\\$1');
+  // Unwrap MathLive 0.111.4 \operatorname{\mathrm{arccot}} -> \operatorname{arccot}
+  // Keep \operatorname{...} intact so KaTeX renders all 12 trig/hyperbolic functions cleanly
+  s = s.replace(/\\operatorname\{\s*\\(?:mathrm|text|rm)\{([^}]+)\}\s*\}/g, '\\operatorname{$1}');
   s = s.replace(/\\text\{([^}]*)\}/g, '$1');
   s = s.replace(/\\exponentialE/g, 'e');
   s = s.replace(/\\imaginaryI/g, 'i');
@@ -113,6 +146,7 @@ export function normalizeLatex(raw: string): string {
 const TRIG_LOG_FUNCS =
   'sin|cos|tan|csc|sec|cot|arcsin|arccos|arctan|arccot|arcsec|arccsc|asin|acos|atan|acot|asec|acsc|sinh|cosh|tanh|coth|sech|csch|arsinh|arcosh|artanh|arcoth|arsech|arcsch|asinh|acosh|atanh|acoth|asech|acsch|ln|log|exp';
 const TRIG_LOG_CMD_RE = new RegExp(`\\\\(${TRIG_LOG_FUNCS})(?![a-zA-Z])`);
+const TRIG_LOG_OP_RE = new RegExp(`\\\\operatorname\\{\\s*(${TRIG_LOG_FUNCS})\\s*\\}`);
 const TRIG_LOG_PLAIN_RE = new RegExp(`\\b(${TRIG_LOG_FUNCS})\\s*\\(`);
 
 /**
@@ -143,7 +177,7 @@ export function classifyLatexInput(rawLatex: string): ProblemDomain {
   }
 
   const hasEqualsOrIneq = /(=|<|>|\\le|\\ge|\\neq|;|\\begin\{cases\})/.test(s);
-  const strippedCmds = s.replace(/\\[a-zA-Z]+/g, ' ');
+  const strippedCmds = s.replace(/\\operatorname\{[^}]*\}/g, ' ').replace(/\\[a-zA-Z]+/g, ' ');
 
   if (hasEqualsOrIneq) {
     if (
@@ -156,7 +190,7 @@ export function classifyLatexInput(rawLatex: string): ProblemDomain {
     return 'algebra';
   }
 
-  if (TRIG_LOG_CMD_RE.test(s) || TRIG_LOG_PLAIN_RE.test(s)) {
+  if (TRIG_LOG_CMD_RE.test(s) || TRIG_LOG_OP_RE.test(s) || TRIG_LOG_PLAIN_RE.test(s)) {
     return 'trig_log';
   }
 
@@ -312,6 +346,96 @@ function replaceLogBase(input: string): string {
   return s;
 }
 
+function replaceTrigPowers(input: string): string {
+  let s = input;
+  let safety = 0;
+  let searchFrom = 0;
+  const re = /(?<![a-zA-Z])(sinh|cosh|tanh|coth|sech|csch|sin|cos|tan|cot|sec|csc)\^/g;
+
+  while (safety++ < 64) {
+    re.lastIndex = searchFrom;
+    const match = re.exec(s);
+    if (!match) break;
+
+    const fn = match[1];
+    const afterCaret = match.index + match[0].length;
+    const expRes = readLatexArg(s, afterCaret);
+    if (!expRes) {
+      searchFrom = afterCaret;
+      continue;
+    }
+
+    let cursor = expRes.nextCursor;
+    while (cursor < s.length && s[cursor] === ' ') cursor++;
+
+    let arg = '';
+    let endIdx = -1;
+    if (s[cursor] === '(') {
+      let depth = 0;
+      for (let i = cursor; i < s.length; i++) {
+        if (s[i] === '(') depth++;
+        else if (s[i] === ')') {
+          depth--;
+          if (depth === 0) {
+            arg = s.slice(cursor + 1, i);
+            endIdx = i + 1;
+            break;
+          }
+        }
+      }
+    } else if (s[cursor] === '{') {
+      const closeBrace = findMatchingBrace(s, cursor);
+      if (closeBrace !== -1) {
+        arg = s.slice(cursor + 1, closeBrace);
+        endIdx = closeBrace + 1;
+      }
+    } else {
+      const atomMatch = /^(\d+(?:\.\d+)?|\\pi|pi|e)/.exec(s.slice(cursor));
+      if (atomMatch) {
+        arg = atomMatch[1];
+        endIdx = cursor + atomMatch[0].length;
+      }
+    }
+
+    if (endIdx === -1) {
+      searchFrom = afterCaret;
+      continue;
+    }
+
+    const replacement = `((${fn}(${arg}))^(${expRes.arg}))`;
+    s = s.slice(0, match.index) + replacement + s.slice(endIdx);
+    searchFrom = match.index + replacement.length;
+  }
+
+  return s;
+}
+
+function replacePercent(input: string): string {
+  let s = input.replace(/(\d+(?:\.\d+)?)\\?%/g, '($1/100)');
+  let safety = 0;
+  while (safety++ < 64) {
+    const match = /\)\\?%/.exec(s);
+    if (!match) break;
+    const closeIdx = match.index;
+    let depth = 0;
+    let openIdx = -1;
+    for (let i = closeIdx; i >= 0; i--) {
+      if (s[i] === ')') depth++;
+      else if (s[i] === '(') {
+        depth--;
+        if (depth === 0) {
+          openIdx = i;
+          break;
+        }
+      }
+    }
+    if (openIdx === -1) break;
+    const inner = s.slice(openIdx, closeIdx + 1);
+    s = s.slice(0, openIdx) + `(${inner}/100)` + s.slice(closeIdx + match[0].length);
+  }
+  return s;
+}
+
 const KNOWN_MATH_NAMES = [
   'sinDeg',
   'cosDeg',
@@ -352,6 +476,7 @@ const KNOWN_MATH_NAMES = [
   'tan',
   'sqrt',
   'nthRoot',
+  'binom',
   'abs',
   'logBase',
   'logTen',
@@ -388,11 +513,17 @@ export function latexToMathJs(rawLatex: string, angleMode: AngleMode): string | 
 
   let s = norm;
 
-  // Replace \frac / \dfrac / \tfrac (supports nested and unbraced MathLive output like \frac12)
+  // Unwrap \operatorname{NAME} -> \NAME internally for mathjs conversion
+  s = s.replace(/\\operatorname\{\s*([a-zA-Z]+)\s*\}/g, '\\$1');
+
+  // Replace \frac / \dfrac / \tfrac / \binom (supports nested and unbraced MathLive output)
   s = replaceLatexCommandWithTwoArgs(s, '\\frac', (a, b) => `((${a})/(${b}))`);
   s = replaceLatexCommandWithTwoArgs(s, '\\dfrac', (a, b) => `((${a})/(${b}))`);
   s = replaceLatexCommandWithTwoArgs(s, '\\tfrac', (a, b) => `((${a})/(${b}))`);
+  s = replaceLatexCommandWithTwoArgs(s, '\\binom', (a, b) => `binom((${a}), (${b}))`);
   s = replaceSqrt(s);
+  // Convert grouping square brackets [ ... ] to ( ... ) after \sqrt[...] has been processed
+  s = s.replace(/\[/g, '(').replace(/\]/g, ')');
   s = replaceLogBase(s);
 
   // Degree marker ^{\circ} or ^\circ
@@ -409,6 +540,9 @@ export function latexToMathJs(rawLatex: string, angleMode: AngleMode): string | 
     /\\(asinh|acosh|atanh|acoth|asech|acsch|sinh|cosh|tanh|coth|sech|csch|asin|acos|atan|acot|asec|acsc|sin|cos|tan|cot|sec|csc|ln|log|exp)(?![a-zA-Z])/g,
     '$1',
   );
+
+  // Rewrite trig/hyperbolic powers like sin^{2}(30) -> ((sin(30))^(2))
+  s = replaceTrigPowers(s);
 
   // Map unprefixed arc* / ar* hyperbolic aliases too (use letter boundaries so "2arcsin(0.5)" matches)
   s = s.replace(/(?<![a-zA-Z])arc(sin|cos|tan|cot|sec|csc)(?![a-zA-Z])/g, 'a$1');
@@ -430,12 +564,23 @@ export function latexToMathJs(rawLatex: string, angleMode: AngleMode): string | 
   s = s.replace(/\\cdot(?![a-zA-Z])/g, '*');
   s = s.replace(/\\times(?![a-zA-Z])/g, '*');
   s = s.replace(/\\div(?![a-zA-Z])/g, '/');
-  s = s.replace(/(\d+(?:\.\d+)?)\\?%/g, '($1/100)');
 
   // Replace remaining braces in exponents/grouping e.g. 2^{3+1} -> 2^(3+1)
   s = s.replace(/\^\{([^{}]+)\}/g, '^($1)');
   // Handle nested braces if any remain
   s = s.replace(/\{/g, '(').replace(/\}/g, ')');
+
+  // Percent after numbers (50%) and closing parens ((10+20)%)
+  s = replacePercent(s);
+
+  // Unparenthesized log/ln e.g. \log 100, \ln e, \ln e^{3}
+  s = s.replace(
+    /(?<![a-zA-Z])(logTen|ln)\s+(?!\()(\d+(?:\.\d+)?|pi|e)(?:\^\(([^()]+)\)|\^(-?\d+(?:\.\d+)?))?/g,
+    (_, fn: string, arg: string, p1?: string, p2?: string) => {
+      const exp = p1 !== undefined ? `^(${p1})` : p2 !== undefined ? `^${p2}` : '';
+      return `${fn}(${arg}${exp})`;
+    },
+  );
 
   const absReplaced = replaceAbsBars(s);
   if (absReplaced === null) return null;

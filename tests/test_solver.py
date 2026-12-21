@@ -370,6 +370,112 @@ class TestMathCraftSolver(unittest.TestCase):
         alt_latexes = [a["latex"] for a in r_expr["alternativeForms"]]
         self.assertNotIn(r_expr["finalAnswerLatex"], alt_latexes)
 
+    def test_14_audit_bug_fixes_all_9_groups(self):
+        # 1 & 3. \operatorname{\mathrm{...}} unwrapped to \operatorname{...} (KaTeX-safe) for all 12 keypad functions
+        op_cases = [
+            (r"\operatorname{\mathrm{arccot}}(1)", "DEG", "45"),
+            (r"\operatorname{\mathrm{arcsec}}(2)", "DEG", "60"),
+            (r"\operatorname{\mathrm{arccsc}}(2)", "DEG", "30"),
+            (r"\operatorname{\mathrm{coth}}(1)", "DEG", "coth(1)"),
+            (r"\operatorname{\mathrm{sech}}(0)", "DEG", "1"),
+            (r"\operatorname{\mathrm{csch}}(1)", "DEG", "csch(1)"),
+            (r"\operatorname{\mathrm{arsinh}}(1)", "DEG", None),
+            (r"\operatorname{\mathrm{arcosh}}(2)", "DEG", "acosh(2)"),
+            (r"\operatorname{\mathrm{artanh}}(0.5)", "DEG", "atanh(1/2)"),
+            (r"\operatorname{\mathrm{arcoth}}(2)", "DEG", "acoth(2)"),
+            (r"\operatorname{\mathrm{arsech}}(0.5)", "DEG", "asech(1/2)"),
+            (r"\operatorname{\mathrm{arcsch}}(1)", "DEG", None),
+        ]
+        for raw_latex, mode, expected_plain in op_cases:
+            res = self.solve(raw_latex, mode)
+            self.assertValidSteps(res)
+            self.assertIn(r"\operatorname{", res["inputLatex"])
+            self.assertNotIn(r"\mathrm{", res["inputLatex"])
+            if expected_plain is not None:
+                self.assertEqual(res["finalAnswerPlain"], expected_plain)
+
+        # 2. Unbraced \binom from MathLive
+        self.assertEqual(self.solve(r"\binom42")["finalAnswerPlain"], "6")
+        self.assertEqual(self.solve(r"\binom{10}3")["finalAnswerPlain"], "120")
+        self.assertEqual(self.solve(r"\binom4{10}")["finalAnswerPlain"], "0")
+        self.assertEqual(solver.normalize_latex(r"\binom42"), r"\binom{4}{2}")
+
+        # 4. Undefined / pole / domain-error arithmetic returns ok=False with Thai errorTh
+        for div0 in (r"\frac{1}{0}", r"\frac{0}{0}", r"0^{-1}"):
+            r = self.solve(div0)
+            self.assertFalse(r["ok"], f"Expected ok=False for {div0}")
+            self.assertIn("ไม่นิยาม", r["errorTh"])
+
+        for dom_err, mode in [
+            (r"\log_{1}(5)", "RAD"),
+            (r"\log(0)", "RAD"),
+            (r"\ln(0)", "RAD"),
+            (r"(-1)!", "RAD"),
+            (r"\tan(90^{\circ})", "DEG"),
+            (r"\tan(\frac{\pi}{2})", "RAD"),
+            (r"\cot(0^{\circ})", "DEG"),
+            (r"\sec(90^{\circ})", "DEG"),
+            (r"\csc(0^{\circ})", "DEG"),
+        ]:
+            r = self.solve(dom_err, mode)
+            self.assertFalse(r["ok"], f"Expected ok=False for {dom_err}")
+            self.assertIn("ไม่นิยาม", r["errorTh"])
+
+        # 4b. Two-sided limit DNE when left != right
+        r_dne = self.solve(r"\lim_{x \to 0} \frac{1}{x}")
+        self.assertValidSteps(r_dne)
+        self.assertEqual(r_dne["finalAnswerPlain"], "DNE")
+        self.assertIn("DNE", r_dne["finalAnswerLatex"])
+
+        # 5. Periodic trig solutions in [0°, 360°) / [0, 2π)
+        r_sin2x = self.solve(r"\sin(2x) = 1", "DEG")
+        self.assertValidSteps(r_sin2x)
+        self.assertEqual(r_sin2x["finalAnswerPlain"], "x = 45, x = 225")
+
+        r_tanx = self.solve(r"\tan(x) = 1", "DEG")
+        self.assertValidSteps(r_tanx)
+        self.assertEqual(r_tanx["finalAnswerPlain"], "x = 45, x = 225")
+
+        r_sin_deg = self.solve(r"\sin(x) = \frac{1}{2}", "DEG")
+        self.assertValidSteps(r_sin_deg)
+        self.assertEqual(r_sin_deg["finalAnswerPlain"], "x = 30, x = 150")
+
+        r_sin_rad = self.solve(r"\sin(x) = \frac{1}{2}", "RAD")
+        self.assertValidSteps(r_sin_rad)
+        self.assertEqual(r_sin_rad["finalAnswerPlain"], "x = pi/6, x = 5*pi/6")
+
+        # 6. No real solution instead of "No closed-form solution"
+        for no_real_eq in (r"\sqrt{x} = -2", r"|x| = -1", r"\cos(x) = 2", r"e^{x} = -1"):
+            r_nr = self.solve(no_real_eq)
+            self.assertValidSteps(r_nr)
+            self.assertEqual(r_nr["finalAnswerPlain"], "No real solution")
+            self.assertIn("ไม่มีคำตอบในจำนวนจริง", r_nr["finalAnswerLatex"])
+
+        # 7. Friendly Thai matrix dimension mismatch & non-3D cross product errors
+        r_mm = self.solve(r"\begin{pmatrix}1&2\\3&4\end{pmatrix} + \begin{pmatrix}1&2&3\\4&5&6\end{pmatrix}")
+        self.assertFalse(r_mm["ok"])
+        self.assertIn("ขนาดของเมทริกซ์ไม่สอดคล้องกัน", r_mm["errorTh"])
+        self.assertNotIn("Matrix size mismatch", r_mm["errorTh"])
+
+        r_2dcross = self.solve(r"\begin{pmatrix}1\\2\end{pmatrix} \times \begin{pmatrix}3\\4\end{pmatrix}")
+        self.assertFalse(r_2dcross["ok"])
+        self.assertIn("3 มิติ", r_2dcross["errorTh"])
+
+        # 8. Complex roots in alternativeForms for degree >= 3 & real odd fractional powers
+        r_cub = self.solve(r"x^3 - 8 = 0")
+        self.assertValidSteps(r_cub)
+        self.assertEqual(r_cub["finalAnswerPlain"], "x = 2")
+        self.assertTrue(any(a["labelTh"] == "รวมรากเชิงซ้อน" for a in r_cub["alternativeForms"]))
+
+        r_quart = self.solve(r"x^4 - 1 = 0")
+        self.assertValidSteps(r_quart)
+        self.assertEqual(r_quart["finalAnswerPlain"], "x = -1, x = 1")
+        self.assertTrue(any(a["labelTh"] == "รวมรากเชิงซ้อน" for a in r_quart["alternativeForms"]))
+
+        r_odd_pow = self.solve(r"(-8)^{\frac{1}{3}}")
+        self.assertValidSteps(r_odd_pow)
+        self.assertEqual(r_odd_pow["finalAnswerPlain"], "-2")
+
 
 if __name__ == "__main__":
     unittest.main()

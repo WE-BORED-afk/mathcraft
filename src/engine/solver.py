@@ -147,6 +147,34 @@ def replace_mixed_fractions(s: str) -> str:
     return "".join(out)
 
 
+def normalize_binom_args(s: str) -> str:
+    """Normalize unbraced `\\binom42`, `\\binom{10}3`, `\\binom4{10}` into `\\binom{n}{k}`."""
+    pattern = re.compile(r"\\binom(?![a-zA-Z])")
+    out: List[str] = []
+    last_idx = 0
+    pos = 0
+    while True:
+        m = pattern.search(s, pos)
+        if not m:
+            break
+        arg_a = read_latex_arg(s, m.end())
+        if arg_a is None:
+            pos = m.end()
+            continue
+        arg_b = read_latex_arg(s, arg_a[1])
+        if arg_b is None:
+            pos = m.end()
+            continue
+        out.append(s[last_idx : m.start()])
+        out.append(f"\\binom{{{normalize_binom_args(arg_a[0])}}}{{{normalize_binom_args(arg_b[0])}}}")
+        last_idx = arg_b[1]
+        pos = last_idx
+    if last_idx == 0:
+        return s
+    out.append(s[last_idx:])
+    return "".join(out)
+
+
 def normalize_latex(raw: str) -> str:
     s = raw.strip()
     if not s:
@@ -160,6 +188,8 @@ def normalize_latex(raw: str) -> str:
     )
     # Convert mixed fractions (both braced/nested and unbraced MathLive output like 2\:\frac12)
     s = replace_mixed_fractions(s)
+    # Normalize unbraced \binom42 -> \binom{4}{2}
+    s = normalize_binom_args(s)
     s = re.sub(r"\\[,;:!]", " ", s)
     s = re.sub(r"\\left\s*", "", s)
     s = re.sub(r"\\right\s*", "", s)
@@ -170,7 +200,9 @@ def normalize_latex(raw: str) -> str:
     s = s.replace("\u2212", "-")
     s = s.replace("\u00d7", "\\times ")
     s = s.replace("\u00f7", "\\div ")
-    s = re.sub(r"\\operatorname\{([^}]+)\}", r"\\\1", s)
+    # Unwrap MathLive 0.111.4 \operatorname{\mathrm{arccot}} -> \operatorname{arccot}
+    # Keep \operatorname{...} intact so KaTeX renders all 12 trig/hyperbolic functions cleanly
+    s = re.sub(r"\\operatorname\{\s*\\(?:mathrm|text|rm)\{([^}]+)\}\s*\}", r"\\operatorname{\1}", s)
     s = re.sub(r"\\text\{([^}]*)\}", r"\1", s)
     s = re.sub(r"\s+", " ", s).strip()
     return s
@@ -334,6 +366,22 @@ def tokenize_latex(s: str) -> List[Token]:
                         i = arg_b[1]
                         continue
                 tokens.append(Token("CMD", "frac"))
+            elif cmd == "operatorname":
+                arg_op = read_latex_arg(s, j)
+                if arg_op is None:
+                    raise ValueError("คำสั่ง \\operatorname ไม่สมบูรณ์")
+                op_name = arg_op[0].strip()
+                op_name = re.sub(r"^\\(?:mathrm|text|rm)\{([^}]+)\}$", r"\1", op_name).strip()
+                if op_name.startswith("\\"):
+                    op_name = op_name[1:]
+                if op_name in FUNC_CMDS:
+                    tokens.append(Token("FUNC", op_name))
+                elif op_name in ("int", "lim", "sum", "prod"):
+                    tokens.append(Token("CALC", op_name))
+                else:
+                    raise ValueError(f"ไม่รองรับคำสั่ง \\operatorname{{{op_name}}}")
+                i = arg_op[1]
+                continue
             elif cmd == "binom":
                 tokens.append(Token("CMD", "binom"))
             elif cmd == "vec":
@@ -502,9 +550,14 @@ class LatexParser:
 
     def _apply_mul(self, left: Any, right: Any, is_cross: bool = False) -> Any:
         if isinstance(left, Matrix) and isinstance(right, Matrix):
-            if is_cross and sorted(left.shape) == [1, 3] and sorted(right.shape) == [1, 3]:
-                self.used_cross_product = True
-                return left.reshape(3, 1).cross(right.reshape(3, 1))
+            if is_cross:
+                if sorted(left.shape) == [1, 3] and sorted(right.shape) == [1, 3]:
+                    self.used_cross_product = True
+                    return left.reshape(3, 1).cross(right.reshape(3, 1))
+                is_left_vec = left.rows == 1 or left.cols == 1
+                is_right_vec = right.rows == 1 or right.cols == 1
+                if is_left_vec and is_right_vec and left.cols != right.rows:
+                    raise ValueError("ผลคูณเชิงเวกเตอร์ (Cross Product) รองรับเฉพาะเวกเตอร์ 3 มิติ")
             # Vector dot product if both are column/row vectors with matching shape and caller used * / \cdot
             if not is_cross and left.shape == right.shape and (left.cols == 1 or left.rows == 1):
                 if left.rows == right.rows and left.cols == 1:
@@ -616,6 +669,15 @@ class LatexParser:
                 if self.match("CONST", "deg"):
                     return base if self.angle_mode == "DEG" else base * pi / 180
                 exp_val = self.parse_unary()
+            if (
+                getattr(base, "is_Number", False)
+                and base.is_real
+                and base < 0
+                and getattr(exp_val, "is_Rational", False)
+                and not exp_val.is_Integer
+                and int(exp_val.q) % 2 == 1
+            ):
+                return real_root(base, int(exp_val.q)) ** int(exp_val.p)
             return base ** exp_val
         return base
 
@@ -1512,6 +1574,27 @@ def make_step(
 def solve_arithmetic_or_trig(expr: Any, input_latex: str, used_trig_log: bool, angle_mode: str) -> Dict[str, Any]:
     domain = "trig_log" if used_trig_log else "arithmetic"
     exact = simplify(expr)
+
+    if exact.has(S.ComplexInfinity, S.NaN) or expr.has(S.ComplexInfinity, S.NaN):
+        is_domain_or_pole = used_trig_log or expr.has(factorial, sp.gamma)
+        error_th = (
+            "ไม่นิยาม (ค่านี้อยู่นอกโดเมนของฟังก์ชัน)"
+            if is_domain_or_pole
+            else "ไม่นิยาม (หารด้วยศูนย์ไม่ได้)"
+        )
+        return {
+            "ok": False,
+            "engine": "sympy",
+            "inputLatex": input_latex,
+            "domain": domain,
+            "domainLabelTh": DOMAIN_LABELS_TH[domain],
+            "finalAnswerLatex": "",
+            "finalAnswerPlain": "",
+            "alternativeForms": [],
+            "methods": [],
+            "errorTh": error_th,
+        }
+
     dec = fmt_decimal(exact)
 
     steps: List[Dict[str, Any]] = []
@@ -1643,7 +1726,7 @@ def _extraneous_no_solution_result(input_latex: str, diff_expr: Any) -> Dict[str
     }
 
 
-def solve_algebra_equation(lhs: Any, rhs: Any, input_latex: str) -> Dict[str, Any]:
+def solve_algebra_equation(lhs: Any, rhs: Any, input_latex: str, angle_mode: str = "RAD") -> Dict[str, Any]:
     orig_denoms = _collect_denominators(lhs) + _collect_denominators(rhs)
     diff_expr = simplify(expand(lhs - rhs))
     free_vars = sorted(list(diff_expr.free_symbols), key=lambda s: s.name)
@@ -1902,13 +1985,95 @@ def solve_algebra_equation(lhs: Any, rhs: Any, input_latex: str) -> Dict[str, An
 
     # General equation solve
     target_var = x
-    sols = solve(Eq(lhs, rhs), target_var)
+    sols: List[Any] = []
+    trig_period_note = False
+    provably_no_real = False
+
+    if len(free_vars) == 1 and _has_trig_func(diff_expr):
+        period_upper = sp.Integer(360) if angle_mode == "DEG" else 2 * pi
+        period_interval = sp.Interval.Ropen(0, period_upper)
+        try:
+            trig_set = solveset(Eq(lhs, rhs), target_var, domain=S.Reals)
+            if trig_set is S.EmptySet:
+                provably_no_real = True
+            else:
+                bounded = Intersection(trig_set, period_interval)
+                if isinstance(bounded, sp.FiniteSet) and len(bounded) > 0:
+                    sols = sorted(
+                        list(bounded),
+                        key=lambda v: float(v.evalf()) if _safe_float(v) is not None else 0.0,
+                    )
+                    trig_period_note = True
+                elif isinstance(trig_set, sp.FiniteSet) and len(trig_set) > 0:
+                    sols = sorted(
+                        list(trig_set),
+                        key=lambda v: float(v.evalf()) if _safe_float(v) is not None else 0.0,
+                    )
+        except Exception:
+            pass
+
+    if not sols and not provably_no_real:
+        sols = solve(Eq(lhs, rhs), target_var)
+
     if orig_denoms and sols:
         sols = [s for s in sols if not _is_extraneous_root(s, target_var, orig_denoms, lhs, rhs)]
         if not sols:
             return _extraneous_no_solution_result(input_latex, diff_expr)
 
+    # Check complex roots for degree >= 3 polynomials
+    complex_alt: Optional[Dict[str, str]] = None
+    if len(free_vars) == 1 and poly is not None and deg >= 3:
+        try:
+            x_c = Symbol(target_var.name)
+            all_sols = solve(Eq(diff_expr.subs(target_var, x_c), 0), x_c)
+            if orig_denoms and all_sols:
+                all_sols = [
+                    s for s in all_sols
+                    if not _is_extraneous_root(s, x_c, [d.subs(target_var, x_c) for d in orig_denoms], lhs.subs(target_var, x_c), rhs.subs(target_var, x_c))
+                ]
+            if len(all_sols) > len(sols):
+                complex_alt = {
+                    "labelTh": "รวมรากเชิงซ้อน",
+                    "latex": ",\\; ".join(f"{sp_latex(target_var)} = {sp_latex(s)}" for s in all_sols),
+                }
+        except Exception:
+            pass
+
     if not sols:
+        is_no_real = provably_no_real
+        if not is_no_real and len(free_vars) == 1:
+            try:
+                if solveset(Eq(lhs, rhs), target_var, domain=S.Reals) is S.EmptySet:
+                    is_no_real = True
+            except Exception:
+                pass
+        if is_no_real:
+            return {
+                "ok": True,
+                "engine": "sympy",
+                "inputLatex": input_latex,
+                "domain": "algebra",
+                "domainLabelTh": DOMAIN_LABELS_TH["algebra"],
+                "finalAnswerLatex": r"\text{ไม่มีคำตอบในจำนวนจริง}",
+                "finalAnswerPlain": "No real solution",
+                "alternativeForms": [complex_alt] if complex_alt else [],
+                "methods": [
+                    {
+                        "id": "no-real-solution",
+                        "nameTh": "ตรวจสอบโดเมนและเรนจ์ของสมการ",
+                        "descriptionTh": "วิเคราะห์ความเป็นไปได้ของคำตอบในระบบจำนวนจริง",
+                        "steps": [
+                            make_step(
+                                "nr-1",
+                                "ตรวจสอบเงื่อนไขในระบบจำนวนจริง",
+                                "ไม่พบค่าตัวแปรที่เป็นจำนวนจริงซึ่งทำให้สมการเป็นจริง",
+                                "เช่น ค่าของรากที่สอง ค่าสัมบูรณ์ เลขยกกำลังฐานบวก หรือช่วงค่าของฟังก์ชันตรีโกณมิติไม่สามารถเท่ากับค่าที่อยู่นอกเรนจ์ได้",
+                                f"{sp_latex(diff_expr)} = 0 \\implies \\emptyset",
+                            )
+                        ],
+                    }
+                ],
+            }
         return {
             "ok": True,
             "engine": "sympy",
@@ -1939,6 +2104,7 @@ def solve_algebra_equation(lhs: Any, rhs: Any, input_latex: str) -> Dict[str, An
     ans_latex = ",\\; ".join(f"{sp_latex(target_var)} = {sp_latex(s)}" for s in sols)
     ans_plain = ", ".join(f"{target_var} = {s}" for s in sols)
     factored_lhs = factor(diff_expr)
+    period_label = "[0°, 360°)" if angle_mode == "DEG" else "[0, 2π)"
     steps = [
         make_step(
             "gen-1",
@@ -1950,8 +2116,8 @@ def solve_algebra_equation(lhs: Any, rhs: Any, input_latex: str) -> Dict[str, An
         make_step(
             "gen-2",
             "แยกตัวประกอบ / ลดรูปสมการ",
-            "แยกตัวประกอบพหุนามหรือประยุกต์ฟังก์ชันผกผัน",
-            "หาตัวประกอบร่วมและใช้สมบัติการแก้สมการเชิงสัญลักษณ์",
+            f"หาคำตอบทั้งหมดในช่วง {period_label}" if trig_period_note else "แยกตัวประกอบพหุนามหรือประยุกต์ฟังก์ชันผกผัน",
+            f"สมการตรีโกณมิติมีคำตอบเป็นคาบ จึงแสดงคำตอบทั้งหมดในช่วงหลัก {period_label}" if trig_period_note else "หาตัวประกอบร่วมและใช้สมบัติการแก้สมการเชิงสัญลักษณ์",
             f"{sp_latex(factored_lhs)} = 0",
         ),
         make_step(
@@ -1964,6 +2130,8 @@ def solve_algebra_equation(lhs: Any, rhs: Any, input_latex: str) -> Dict[str, An
     ]
     graph = build_graph_for_univariate(diff_expr, label=f"y = {sp_latex(diff_expr)}") if len(free_vars) == 1 else None
     gen_alts: List[Dict[str, str]] = []
+    if complex_alt:
+        gen_alts.append(complex_alt)
     dec_str: Optional[str] = None
     if len(free_vars) == 1:
         dec_list = [fmt_decimal(s) for s in sols]
@@ -2431,7 +2599,99 @@ def solve_calculus(expr: Any, input_latex: str, angle_mode: str = "RAD") -> Dict
     if isinstance(expr, Limit):
         body, var, pt, direction = expr.args
         dir_str = str(direction)
-        res = sp_limit(body, var, pt, dir=dir_str)
+
+        # Check two-sided limit existence when no explicit + / - direction is specified
+        if dir_str == "+-" and pt not in (oo, -oo):
+            left_lim = None
+            right_lim = None
+            try:
+                left_lim = sp_limit(body, var, pt, dir="-")
+            except Exception:
+                pass
+            try:
+                right_lim = sp_limit(body, var, pt, dir="+")
+            except Exception:
+                pass
+
+            sides_disagree = False
+            if left_lim is not None and right_lim is not None:
+                if left_lim != right_lim:
+                    try:
+                        if left_lim.has(oo, -oo, S.ComplexInfinity, S.NaN) or right_lim.has(oo, -oo, S.ComplexInfinity, S.NaN):
+                            sides_disagree = True
+                        elif simplify(left_lim - right_lim) != 0:
+                            sides_disagree = True
+                    except Exception:
+                        sides_disagree = True
+
+            res = None
+            try:
+                res = sp_limit(body, var, pt, dir=dir_str)
+            except Exception:
+                if sides_disagree:
+                    res = S.ComplexInfinity
+                else:
+                    raise
+
+            is_dne = (
+                sides_disagree
+                or res is S.ComplexInfinity
+                or (res is not None and res.has(S.ComplexInfinity, S.NaN))
+                or isinstance(res, sp.AccumBounds)
+            )
+            if is_dne:
+                steps.append(
+                    make_step(
+                        "lim-1",
+                        "ตรวจสอบลิมิตซ้ายและลิมิตขวา",
+                        f"พิจารณาลิมิตจากฝั่งซ้ายและฝั่งขวาเข้าสู่ {sp_latex(pt)}{deg_note}",
+                        "ลิมิตสองข้างจะมีค่าก็ต่อเมื่อลิมิตซ้ายและลิมิตขวาเข้าสู่ค่าเดียวกัน",
+                        f"\\lim_{{{var.name} \\to {sp_latex(pt)}}} {sp_latex(body)}",
+                    )
+                )
+                if left_lim is not None and right_lim is not None and sides_disagree:
+                    detail_expr = (
+                        f"\\lim_{{{var.name} \\to {sp_latex(pt)}^-}} {sp_latex(body)} = {sp_latex(left_lim)}"
+                        f" \\neq {sp_latex(right_lim)} = "
+                        f"\\lim_{{{var.name} \\to {sp_latex(pt)}^+}} {sp_latex(body)}"
+                    )
+                    summary_dne = "ลิมิตซ้ายและลิมิตขวาไม่เท่ากัน จึงไม่มีลิมิตสองข้างที่จุดนี้"
+                else:
+                    detail_expr = r"\text{ไม่มีลิมิต (DNE)}"
+                    summary_dne = "ฟังก์ชันไม่ลู่เข้าสู่ค่าเดียวที่จุดเป้าหมาย จึงไม่มีลิมิต"
+                steps.append(
+                    make_step(
+                        "lim-2",
+                        "สรุปว่าไม่มีลิมิต (DNE)",
+                        summary_dne,
+                        "เมื่อลิมิตฝั่งซ้ายไม่เท่ากับลิมิตฝั่งขวา (หรือค่าแกว่งไม่ลู่เข้า) ลิมิตสองข้างจะไม่มีค่า (Does Not Exist)",
+                        detail_expr,
+                    )
+                )
+                graph = build_graph_for_univariate(body, label="f(x)")
+                return {
+                    "ok": True,
+                    "engine": "sympy",
+                    "inputLatex": input_latex,
+                    "domain": "calculus",
+                    "domainLabelTh": DOMAIN_LABELS_TH["calculus"],
+                    "finalAnswerLatex": r"\text{ไม่มีลิมิต (DNE)}",
+                    "finalAnswerPlain": "DNE",
+                    "decimalApprox": None,
+                    "alternativeForms": [],
+                    "methods": [
+                        {
+                            "id": "calculus-limit",
+                            "nameTh": "วิธีวิเคราะห์และหาค่าลิมิต",
+                            "descriptionTh": "เปรียบเทียบลิมิตซ้ายและลิมิตขวาที่จุดเป้าหมาย",
+                            "steps": steps,
+                        }
+                    ],
+                    "graph": graph,
+                }
+        else:
+            res = sp_limit(body, var, pt, dir=dir_str)
+
         # Check indeterminate or direct substitution
         direct_note = f"ลองแทนค่าตัวแปรเข้าใกล้จุดลิมิตโดยตรง{deg_note}"
         rule_note = "หากแทนค่าแล้วได้รูปแบบไม่กำหนด (0/0 หรือ ∞/∞) ให้แยกตัวประกอบตัดทอน หรือใช้กฎโลปิตาล (L'Hôpital's Rule)"
@@ -3077,7 +3337,7 @@ def solve_latex(raw_latex: str, angle_mode: str = "RAD") -> str:
                 return _finalize(res)
 
             if rel_op == "=":
-                res = solve_algebra_equation(lhs, rhs, display_input_latex)
+                res = solve_algebra_equation(lhs, rhs, display_input_latex, angle_mode)
             else:
                 res = solve_inequality(lhs, rhs, rel_op, display_input_latex)
             return _finalize(res)
@@ -3100,7 +3360,11 @@ def solve_latex(raw_latex: str, angle_mode: str = "RAD") -> str:
         return _finalize(res)
 
     except ZeroDivisionError:
-        err_msg = "เกิดการหารด้วยศูนย์ (ไม่สามารถคำนวณได้)"
+        err_msg = "ไม่นิยาม (หารด้วยศูนย์ไม่ได้)"
+    except sp.NonSquareMatrixError:
+        err_msg = "เมทริกซ์สำหรับการดำเนินการนี้ต้องเป็นเมทริกซ์จัตุรัส"
+    except sp.ShapeError:
+        err_msg = "ขนาดของเมทริกซ์ไม่สอดคล้องกันสำหรับการดำเนินการนี้"
     except Exception as exc:
         err_msg = str(exc) or "รูปแบบสมการไม่ถูกต้อง กรุณาตรวจสอบวงเล็บหรือเครื่องหมาย"
 

@@ -83,4 +83,55 @@ describe('fastEngine', () => {
     expect(evaluateFast('\\sqrt9', 'DEG')?.finalAnswerPlain).toBe('3');
     expect(evaluateFast('\\sqrt[3]{-8}', 'RAD')?.finalAnswerPlain).toBe('-2');
   });
+
+  it('evaluates all 12 MathLive \\operatorname{\\mathrm{...}} trig/hyperbolic buttons cleanly', () => {
+    expect(evaluateFast('\\operatorname{\\mathrm{arccot}}(1)', 'DEG')?.finalAnswerPlain).toBe('45');
+    expect(evaluateFast('\\operatorname{\\mathrm{arcsec}}(2)', 'DEG')?.finalAnswerPlain).toBe('60');
+    expect(evaluateFast('\\operatorname{\\mathrm{arccsc}}(2)', 'DEG')?.finalAnswerPlain).toBe('30');
+    expect(Number(evaluateFast('\\operatorname{\\mathrm{coth}}(1)', 'DEG')?.finalAnswerPlain)).toBeCloseTo(
+      Math.cosh(1) / Math.sinh(1),
+      6,
+    );
+    expect(evaluateFast('\\operatorname{\\mathrm{sech}}(0)', 'DEG')?.finalAnswerPlain).toBe('1');
+    expect(Number(evaluateFast('\\operatorname{\\mathrm{csch}}(1)', 'DEG')?.finalAnswerPlain)).toBeCloseTo(
+      1 / Math.sinh(1),
+      6,
+    );
+    expect(Number(evaluateFast('\\operatorname{\\mathrm{arsinh}}(1)', 'DEG')?.finalAnswerPlain)).toBeCloseTo(
+      Math.asinh(1),
+      6,
+    );
+    expect(Number(evaluateFast('\\operatorname{\\mathrm{arcosh}}(2)', 'DEG')?.finalAnswerPlain)).toBeCloseTo(
+      Math.acosh(2),
+      6,
+    );
+    expect(Number(evaluateFast('\\operatorname{\\mathrm{artanh}}(0.5)', 'DEG')?.finalAnswerPlain)).toBeCloseTo(
+      Math.atanh(0.5),
+      6,
+    );
+    expect(Number(evaluateFast('\\operatorname{\\mathrm{arcoth}}(2)', 'DEG')?.finalAnswerPlain)).toBeCloseTo(
+      0.5 * Math.log(3),
+      6,
+    );
+    expect(Number(evaluateFast('\\operatorname{\\mathrm{arsech}}(0.5)', 'DEG')?.finalAnswerPlain)).toBeCloseTo(
+      Math.acosh(2),
+      6,
+    );
+    expect(Number(evaluateFast('\\operatorname{\\mathrm{arcsch}}(1)', 'DEG')?.finalAnswerPlain)).toBeCloseTo(
+      Math.asinh(1),
+      6,
+    );
+  });
+
+  it('evaluates \\binom, trig powers, paren percent, square brackets, and unparenthesized log/ln', () => {
+    expect(evaluateFast('\\binom42', 'DEG')?.finalAnswerPlain).toBe('6');
+    expect(evaluateFast('\\binom{10}3', 'DEG')?.finalAnswerPlain).toBe('120');
+    expect(evaluateFast('\\binom4{10}', 'DEG')?.finalAnswerPlain).toBe('0');
+    expect(evaluateFast('\\binom{5}{2}', 'DEG')?.finalAnswerPlain).toBe('10');
+    expect(evaluateFast('\\sin^{2}(30) + \\cos^{2}(30)', 'DEG')?.finalAnswerPlain).toBe('1');
+    expect(evaluateFast('(10+20)\\%', 'DEG')?.finalAnswerLatex).toBe('\\frac{3}{10}');
+    expect(evaluateFast('[2+3] \\times 4', 'DEG')?.finalAnswerPlain).toBe('20');
+    expect(evaluateFast('\\log 100', 'DEG')?.finalAnswerPlain).toBe('2');
+    expect(evaluateFast('\\ln e', 'RAD')?.finalAnswerPlain).toBe('1');
+  });
 });

@@ -64,4 +64,40 @@ describe('latexParser', () => {
     expect(latexToMathJs('5 \\pm 3', 'DEG')).toBeNull();
     expect(latexToMathJs('\\pm 5', 'DEG')).toBeNull();
   });
+
+  it('unwraps MathLive \\operatorname{\\mathrm{...}} while preserving \\operatorname{...} for KaTeX', () => {
+    const funcs = [
+      'arccot',
+      'arcsec',
+      'arccsc',
+      'coth',
+      'sech',
+      'csch',
+      'arsinh',
+      'arcosh',
+      'artanh',
+      'arcoth',
+      'arsech',
+      'arcsch',
+    ];
+    for (const fn of funcs) {
+      expect(normalizeLatex(`\\operatorname{\\mathrm{${fn}}}(1)`)).toBe(`\\operatorname{${fn}}(1)`);
+      expect(classifyLatexInput(`\\operatorname{\\mathrm{${fn}}}(1)`)).toBe('trig_log');
+      expect(latexToMathJs(`\\operatorname{\\mathrm{${fn}}}(1)`, 'DEG')).not.toBeNull();
+    }
+  });
+
+  it('normalizes unbraced \\binom and converts \\binom, trig powers, paren percent, brackets, and bare log/ln', () => {
+    expect(normalizeLatex('\\binom42')).toBe('\\binom{4}{2}');
+    expect(normalizeLatex('\\binom{10}3')).toBe('\\binom{10}{3}');
+    expect(normalizeLatex('\\binom4{10}')).toBe('\\binom{4}{10}');
+    expect(latexToMathJs('\\binom42', 'DEG')).toBe('binom((4), (2))');
+    expect(latexToMathJs('\\sin^{2}(30) + \\cos^{2}(30)', 'DEG')).toBe(
+      '((sinDeg(30))^(2)) + ((cosDeg(30))^(2))',
+    );
+    expect(latexToMathJs('(10+20)\\%', 'DEG')).toBe('((10+20)/100)');
+    expect(latexToMathJs('[2+3] \\times 4', 'DEG')).toBe('(2+3) * 4');
+    expect(latexToMathJs('\\log 100', 'DEG')).toBe('logTen(100)');
+    expect(latexToMathJs('\\ln e', 'RAD')).toBe('ln(e)');
+  });
 });
